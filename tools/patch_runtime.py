@@ -55,8 +55,14 @@ struct Ctx {
     uint32_t entry = 0, stack = 0;
     HostThread* ht = nullptr;  // the guest thread to act as when it runs
     Cpu* cpu = nullptr;        // this context's registers
+    // save states: whether this context's host thread is running guest code now (a guest thread's own
+    // stack: it is at home; a coroutine: it holds the baton) and whether a coroutine's entry returned
+    std::atomic<bool> active{false};
+    std::atomic<bool> done{false};
+    uint32_t id = 0;  // a coroutine: the OSCoroutine it was made for (its identity in save states)
 };
 static std::mutex g_m;
+static std::vector<Ctx*> g_all;  // every context ever made (under g_m)
 static std::unordered_map<uint32_t, Ctx*> g_saved;                          // OSCoroutine -> context saved in it
 static std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> g_init;  // OSCoroutine -> entry, stack
 static thread_local Ctx* t_ctx = nullptr;
@@ -87,6 +93,8 @@ static void run(Ctx* x) {
         adopt(x);
         x->cpu->r[1] = x->stack;
         x->restart = false;
+        x->done = false;
+        x->active = true;
         try {
             guest_call(x->cpu, x->entry);
             LOG("[sfg-co] coroutine entry %08X returned; context parked", x->entry);
@@ -95,6 +103,8 @@ static void run(Ctx* x) {
         }
         // parked for good unless re-initialised: wait for a restart request
         if (!x->restart) {
+            x->done = true;
+            x->active = false;
             std::unique_lock<std::mutex> lk(x->m);
             x->go = false;
             x->cv.wait(lk, [&] { return x->go && x->restart; });
@@ -140,6 +150,9 @@ HLE(coreinit, OSSwitchCoroutine) {
     if (!t_ctx) {
         t_ctx = new Ctx();
         t_ctx->cpu = c;
+        t_ctx->active = true;
+        std::lock_guard<std::mutex> lk(g_m);
+        g_all.push_back(t_ctx);
     }
     Ctx* me = t_ctx;
     HostThread* who = t_self;
@@ -154,12 +167,15 @@ HLE(coreinit, OSSwitchCoroutine) {
             if (!target || !target->coroutine) {
                 target = new Ctx();
                 target->coroutine = true;
+                target->id = to;
                 target->cpu = new Cpu(*c);  // r2, r13, GQRs and FPSCR as the caller has them
                 target->entry = in->second.first;
                 target->stack = in->second.second;
                 g_saved[to] = target;
+                g_all.push_back(target);
                 g_init.erase(in);
                 me->go = false;
+                me->active = false;
                 start(target);
                 give_turn(target, who);
                 goto wait;
@@ -177,11 +193,142 @@ HLE(coreinit, OSSwitchCoroutine) {
     }
     if (target == me) return;
     me->go = false;
+    me->active = false;
     give_turn(target, who);
 wait:
     wait_turn(me);
     adopt(me);
+    me->active = true;
     if (me->restart) throw GuestExit{kRestart};
+}
+
+// Save states (StarFoxGuardRecomp, runtime/sfg_frame.cpp sfg_ss_*). A coroutine's host stack cannot be
+// saved, so a state is made only at the frame start with every guest thread on its own stack and every
+// coroutine suspended in OSSwitchCoroutine (or finished). Each suspended coroutine's registers are
+// saved; loading into the running game needs the same coroutine suspended at the same place (stack
+// pointer, return address and guest back chain, as threads.cpp same_chain demands of parked threads),
+// so its host frames are the saved ones and only its registers and guest memory change.
+namespace sfg_co {
+struct CoRec { uint32_t id, entry, stack; uint8_t done, active, pad[2]; Cpu cpu; };
+static const char* kWaitKinds[] = {"-", "mutex", "event", "msg-send", "msg-recv", "sleepq", "join", "rdv", "sleep", "service", "entry"};
+// a running coroutine is safe to save when the guest thread it runs as is parked in an HLE wait
+// (MainUpdate rests inside a task, waiting for the main thread's event, at every frame start)
+static bool parked(Ctx* x) { return x->ht && x->ht->wst.load() == kParked && x->ht->wait_kind != W_ENTRY; }
+}
+bool sfg_co_ss_ready(std::string& why) {
+    using namespace sfg_co;
+    std::lock_guard<std::mutex> lk(g_m);
+    for (Ctx* x : g_all) {
+        if (!x->coroutine || !x->active.load() || parked(x)) continue;
+        HostThread* t = x->ht;
+        char buf[300];
+        snprintf(buf, sizeof buf, "game task %08X (entry %08X) lr %08X sp %08X as thread %s is running", x->id, x->entry, x->cpu->lr,
+                 x->cpu->r[1], t ? threads::thread_name(t).c_str() : "?");
+        why = buf;
+        static int logged = 0;
+        if (logged++ < 3) {
+            LOG("[sfg-ss] save refused: %s", buf);
+            for (Ctx* y : g_all)
+                if (y->coroutine)
+                    LOG("[sfg-ss]   task %08X entry %08X active %d done %d lr %08X sp %08X thread %s %s", y->id, y->entry, (int)y->active.load(),
+                        (int)y->done.load(), y->cpu->lr, y->cpu->r[1], y->ht ? threads::thread_name(y->ht).c_str() : "-",
+                        y->ht && parked(y) ? kWaitKinds[y->ht->wait_kind < 11 ? y->ht->wait_kind : 0] : "");
+        }
+        return false;
+    }
+    return true;
+}
+void sfg_co_ss_save(ss::Writer& w) {
+    using namespace sfg_co;
+    std::lock_guard<std::mutex> lk(g_m);
+    std::vector<CoRec> recs;
+    for (Ctx* x : g_all) {
+        if (!x->coroutine) continue;
+        CoRec r{};
+        r.id = x->id, r.entry = x->entry, r.stack = x->stack, r.done = x->done ? 1 : 0, r.active = x->active ? 1 : 0;
+        r.cpu = *x->cpu;
+        r.cpu.thread = nullptr;
+        recs.push_back(r);
+    }
+    std::sort(recs.begin(), recs.end(), [](auto& a, auto& b) { return a.id < b.id; });
+    w.u32((uint32_t)recs.size());
+    for (auto& r : recs) w.pod(r);
+    // which coroutine is saved in which OSCoroutine (guest threads' own stacks left out: they are stale)
+    std::vector<std::pair<uint32_t, uint32_t>> map;
+    for (auto& [key, x] : g_saved) if (x->coroutine) map.push_back({key, x->id});
+    std::sort(map.begin(), map.end());
+    w.u32((uint32_t)map.size());
+    for (auto& [k, id] : map) { w.u32(k); w.u32(id); }
+    std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t>>> init(g_init.begin(), g_init.end());
+    std::sort(init.begin(), init.end());
+    w.u32((uint32_t)init.size());
+    for (auto& [k, v] : init) { w.u32(k); w.u32(v.first); w.u32(v.second); }
+    LOG("[sfg-ss] saved %zu tasks", recs.size());
+}
+static sfg_co::Ctx* sfg_co_by_id(uint32_t id) {
+    for (sfg_co::Ctx* x : sfg_co::g_all) if (x->coroutine && x->id == id) return x;
+    return nullptr;
+}
+// all threads parked, the snapshot's memory readable through ss::snap_ld32 (same_chain)
+bool sfg_co_ss_check(ss::Reader& r, std::string& why) {
+    using namespace sfg_co;
+    const uint32_t n = r.u32();
+    if (!r.ok || n > 4096) { why = "corrupt task section"; return false; }
+    std::vector<CoRec> recs(n);
+    for (auto& x : recs) r.bytes(&x, sizeof x);
+    const uint32_t nm = r.u32();
+    if (!r.ok || nm > 65536 || !r.bytes(nullptr, size_t(nm) * 8)) { why = "corrupt task section"; return false; }
+    const uint32_t ni = r.u32();
+    if (!r.ok || ni > 65536 || !r.bytes(nullptr, size_t(ni) * 12)) { why = "corrupt task section"; return false; }
+    std::lock_guard<std::mutex> lk(g_m);
+    char buf[240];
+    for (auto& s : recs) {
+        if (s.done) continue;  // finished in the save: the game initialises it again before using it
+        Ctx* x = sfg_co_by_id(s.id);
+        if (!x || x->done || x->active.load() != (bool)s.active) {
+            snprintf(buf, sizeof buf, "game task %08X: %s in the save, %s here", s.id, s.active ? "waiting inside" : "paused",
+                     !x ? "missing" : x->done ? "finished" : x->active ? "waiting inside" : "paused");
+            why = buf;
+            return false;
+        }
+        if (!same_chain(*x->cpu, s.cpu)) {
+            snprintf(buf, sizeof buf, "game task %08X is at a different place (lr %08X sp %08X, saved lr %08X sp %08X)", s.id, x->cpu->lr,
+                     x->cpu->r[1], s.cpu.lr, s.cpu.r[1]);
+            why = buf;
+            return false;
+        }
+    }
+    return true;
+}
+void sfg_co_ss_load(ss::Reader& r) {
+    using namespace sfg_co;
+    const uint32_t n = r.u32();
+    std::vector<CoRec> recs(n);
+    for (auto& x : recs) r.bytes(&x, sizeof x);
+    std::lock_guard<std::mutex> lk(g_m);
+    const uint32_t nm = r.u32();
+    std::vector<std::pair<uint32_t, uint32_t>> map(nm);
+    for (auto& [k, id] : map) { k = r.u32(); id = r.u32(); }
+    const uint32_t ni = r.u32();
+    g_init.clear();
+    for (uint32_t i = 0; i < ni && r.ok; i++) {
+        const uint32_t k = r.u32(), e = r.u32(), st = r.u32();
+        g_init[k] = {e, st};
+    }
+    for (auto& s : recs) {
+        if (s.done) continue;
+        Ctx* x = sfg_co_by_id(s.id);  // checked: the same task, waiting or paused at the same place
+        Cpu keep = *x->cpu;
+        *x->cpu = s.cpu;
+        x->cpu->thread = keep.thread;  // the guest thread it acts as stays (adopt() sets it again on resume)
+        x->cpu->core = keep.core;
+        x->entry = s.entry, x->stack = s.stack;
+    }
+    // the saved OSCoroutine -> task map (coroutines that exist here; guest threads' own stacks stay)
+    for (auto it = g_saved.begin(); it != g_saved.end();) it = it->second->coroutine ? g_saved.erase(it) : std::next(it);
+    for (auto& [k, id] : map)
+        if (Ctx* x = sfg_co_by_id(id)) g_saved[k] = x;
+    LOG("[sfg-ss] restored %u tasks", n);
 }
 
 // OSCondition (StarFoxGuardRecomp). OSWaitCond(cond, mutex): release the mutex (all levels), sleep until
@@ -263,6 +410,58 @@ HLE(snd_core, AXRegisterFrameCallback) {
         for (uint32_t& cb : g_app_frame_cb)
             if (!cb) { cb = current; break; }
     ret(c, previous);
+}
+// StarFoxGuardRecomp (2026-12-06): voice calls the game reaches at the end of a mission (028F5D78).
+// AXCheckVoiceOffsets(AXPBOFFSET*): on the console it refuses sample data that crosses a 512 MiB line;
+// guest memory here has no such line, so every set of offsets is valid.
+HLE(snd_core, AXCheckVoiceOffsets) { ret(c, 1); }
+// Diagnostic: voices taken through AXAcquireVoice (CRI's sound output, e.g. a movie's soundtrack) are
+// logged once a second for 20 s: started or not, sample format, position against loop and end.
+static void sfg_watch_voice(uint32_t vpb, uint32_t lr) {
+    static std::mutex m;
+    static std::vector<uint32_t> watched;
+    static bool running = false;
+    std::lock_guard<std::mutex> lk(m);
+    watched.push_back(vpb);
+    LOG("[sfg-ax] AXAcquireVoice -> voice %08X (lr %08X)", vpb, lr);
+    if (running) return;
+    running = true;
+    std::thread([] {
+        for (int t = 1; t <= 20; t++) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            std::vector<uint32_t> list;
+            { std::lock_guard<std::mutex> l2(m); list = watched; }
+            std::lock_guard<std::mutex> ax(g_ax_mutex);
+            for (uint32_t a : list)
+                if (Voice* v = voice(a))
+                    LOG("[sfg-ax] t=%ds voice %08X acquired %d state %u type %u format %02X loop %u samples %08X cur %08X loop %08X end %08X",
+                        t, a, (int)v->acquired, (unsigned)v->state, (unsigned)v->type, (unsigned)v->format, (unsigned)v->loop, v->samples,
+                        v->cur_abs, v->loop_abs, v->end_abs);
+        }
+    }).detach();
+}
+// AXAcquireVoice(priority, callback, userParam): the older form of AXAcquireVoiceEx with a plain callback
+HLE(snd_core, AXAcquireVoice) {
+    static const PpcFunc ex = hle_find("snd_core", "AXAcquireVoiceEx");
+    const uint32_t callback = arg(c, 1);
+    c->r[4] = 0;
+    ex(c);
+    if (const uint32_t vpb = c->r[3]) {
+        st32(vpb + kVpbCallback, callback);
+        sfg_watch_voice(vpb, c->lr);
+    }
+}
+// AXVoiceBegin/AXVoiceEnd(voice): keep the voice's settings together while the game changes several;
+// every voice call here takes g_ax_mutex already, so there is nothing to hold
+HLE(snd_core, AXVoiceBegin) {}
+HLE(snd_core, AXVoiceEnd) {}
+// AXGetDeviceFinalOutput(device, buffer, bufferSize, info): the final mix as the console sends it out;
+// not kept here: silence, and nothing written but the buffer
+HLE(snd_core, AXGetDeviceFinalOutput) {
+    static int logged = 0;
+    if (logged++ < 3) LOG("[sfg-ax] AXGetDeviceFinalOutput(%u, %08X, %u, %08X) lr %08X: silence", arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), c->lr);
+    if (arg(c, 1) && arg(c, 2) && arg(c, 2) < 0x100000) memset(mem::ptr(arg(c, 1)), 0, arg(c, 2));
+    ret(c, 0);
 }
 ''',
     'src/gx2/gx2_core.cpp': '''

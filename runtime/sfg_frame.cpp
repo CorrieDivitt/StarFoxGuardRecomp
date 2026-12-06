@@ -1,13 +1,65 @@
 // Star Fox Guard: the game-specific side of the runtime (built through CT_EXTRA_SOURCES).
 // The patch scripts in tools/runtime_patches come from CaptainToadRecomp and call a few functions that
-// project implemented in its ct_frame.cpp and ct_prompts.cpp. Star Fox Guard has no hooks yet, so each
-// of them answers "not available" here. The ct_ names are kept so the inherited patch text applies
-// unchanged; game hooks (hook_<address>, listed in profiles/star-fox-guard-usa-v0.json) go in this file.
+// project implemented in its ct_frame.cpp and ct_prompts.cpp. The ct_ names are kept so the inherited
+// patch text applies unchanged; game hooks (hook_<address>, listed in profiles/star-fox-guard-usa-v0.json)
+// go in this file.
 #include <cstdint>
 #include <string>
+#include <cstdlib>
+#include "runtime.h"
+#include "savestate.h"
 
-// Save states need a per-frame hook in the game (none identified yet): the Saves tab says so.
-extern "C" bool ct_save_states_available() { return false; }
+namespace ss { void ct_service(Cpu* c); }  // savestate.cpp, Captain Toad additions (tools/patch_runtime.py)
+
+// ---------------------------------------------------------------- frame start and save states
+// USA v0 0x0236BC94 is the first thing the main loop (thread "MainLoop", 0236CB68) calls in every frame,
+// from 0x0236CBA4: it waits for the frame and presents the previous one (0236BD8C -> 026AC380, which
+// swaps the TV and GamePad buffers); the frame's jobs come after it, and the previous frame's jobs have
+// all been waited for (02545C1C) before it. Its entry is where save states are made and loaded
+// (savestate.cpp ss::ct_service): the main thread is there every frame with the same call chain and the
+// other threads can be parked. The init checklist (0236B634) calls it once as well: that call is left
+// alone (another call chain).
+extern "C" __attribute__((weak)) void f_0236BC94_orig(Cpu* c);
+// PARKED 2026-12-06: saving works, but a load needs every paused game task (a coroutine = a native host
+// stack) to be paused at the same place as in the save, which a restarted game never is and the running
+// game rarely is (HANDOFF 2u). Off until tasks can resume from saved data; SFG_SAVE_STATES=1 turns it on.
+extern "C" bool ct_save_states_available() { return f_0236BC94_orig != nullptr && std::getenv("SFG_SAVE_STATES") != nullptr; }
+extern "C" void hook_0236BC94(Cpu* c) {
+    static const bool enabled = ct_save_states_available();  // hotkeys and automatic saves too, not only the Saves tab
+    if (enabled && c->lr == 0x0236CBA8u) ss::ct_service(c);  // the main loop's call (from 0236CBA4)
+    f_0236BC94_orig(c);
+}
+
+// Star Fox Guard's host-side state for save states (section 'SFGH' in savestate.cpp): the game's task
+// coroutines (threads.cpp, tools/patch_runtime.py), the locked cache and the tiling apertures
+// (sfg_hle.cpp). A save waits (the reference retries it on the next frames) until no task runs and no
+// aperture is open.
+bool sfg_co_ss_ready(std::string& why);
+void sfg_co_ss_save(ss::Writer& w);
+bool sfg_co_ss_check(ss::Reader& r, std::string& why);
+void sfg_co_ss_load(ss::Reader& r);
+void sfg_lc_ss_save(ss::Writer& w);
+bool sfg_lc_ss_check(ss::Reader& r, std::string& why);
+void sfg_lc_ss_load(ss::Reader& r);
+bool sfg_ap_ss_ready(std::string& why);
+constexpr uint32_t kSfgStateVersion = 1;
+bool sfg_ss_ready(std::string& why) { return sfg_co_ss_ready(why) && sfg_ap_ss_ready(why); }
+void sfg_ss_save(ss::Writer& w) {
+    w.u32(kSfgStateVersion);
+    sfg_co_ss_save(w);
+    sfg_lc_ss_save(w);
+}
+bool sfg_ss_check(ss::Reader r, std::string& why) {
+    if (r.at_end()) { why = "made by an older build (no Star Fox Guard task data)"; return false; }
+    if (r.u32() != kSfgStateVersion) { why = "made by another build (Star Fox Guard task data version)"; return false; }
+    return sfg_co_ss_check(r, why) && sfg_lc_ss_check(r, why);
+}
+void sfg_ss_load(ss::Reader r) {
+    r.u32();
+    sfg_co_ss_load(r);
+    sfg_lc_ss_load(r);
+    LOG("[sfg-ss] tasks, locked cache and apertures restored");
+}
 
 // No camera or aspect hook yet: the picture keeps the game's own 16:9 shape.
 extern "C" bool ct_camera_hook_available() { return false; }
@@ -47,72 +99,46 @@ const bool g_sfg_trace_writer = [] {
 }();
 }
 
-// Diagnostic (SFG_SCRATCH_LOG=1, default on): the engine's per-core scratch allocator. A block is
-// freed only by the core that allocated it (the free ignores addresses outside the caller's block),
-// so a job that allocates on one core and frees on another leaks. Each allocation is remembered with
-// its core, thread and caller; a free from another core is logged, and when an allocation fails the
-// blocks still held are listed.
-#include <algorithm>
-#include <map>
-#include <string>
-#include <mutex>
+// Diagnostic (SFG_SCENE_LOG=1), every 2 s: archive reads (FSReadFileWithPos, sfg_hle.cpp) in that time,
+// the loading script's loader state (10351B58: 1 = waiting for the camera, 4 = done), the camera selector
+// (10322A70: 1 = the special camera at 1030CF90) and index (103C1BB0), and the active camera's state
+// (+0x3F0; the loader moves on at 5). USA v0 addresses (02367E9C, 02317ED8).
+#include <atomic>
 #include "runtime.h"
-extern "C" __attribute__((weak)) void f_02197DB4_orig(Cpu* c);
-extern "C" __attribute__((weak)) void f_02197FF8_orig(Cpu* c);
+extern std::atomic<uint64_t> g_sfg_read_bytes, g_sfg_read_calls;
+namespace gfxvk { void sfg_r8_report(void (*cb)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t)); }  // surfaces.cpp
+#include <map>
+#include <algorithm>
 namespace {
-struct ScratchRec { uint32_t size, lr, thread, core; };
-std::mutex g_scratch_m;
-std::map<uint32_t, ScratchRec> g_scratch;
-int g_scratch_lines = 0;
-}
-extern "C" void hook_02197DB4(Cpu* c) {
-    const uint32_t size = c->r[3], lr = c->lr, core = c->core, thread = threads::current_thread();
-    f_02197DB4_orig(c);
-    const uint32_t r = c->r[3];
-    std::lock_guard<std::mutex> lk(g_scratch_m);
-    if (r) {
-        static bool first[4];
-        if (!first[core & 3]) { first[core & 3] = true; LOG("[sfg-scratch] core %u: first block %08X (%X bytes, thread %08X, lr %08X)", core, r, size, thread, lr); }
-        g_scratch[r] = {size, lr, thread, core};
-        return;
-    }
-    // the same refusal again (a retry loop): count it, log every 1000th
-    static uint32_t last_core = ~0u, last_size = 0, last_lr = 0, repeats = 0;
-    if (core == last_core && size == last_size && lr == last_lr) {
-        if (++repeats % 1000 == 0) LOG("[sfg-scratch] core %u: the same refusal %u times", core, repeats);
-        return;
-    }
-    last_core = core, last_size = size, last_lr = lr, repeats = 0;
-    if (g_scratch_lines > 60) return;
-    g_scratch_lines++;
-    {  // the core's control block: 6 bitmap words, +0x18 base, +0x1C, +0x20 capacity
-        const uint32_t cb = core < 3 ? ld32(0x10120000u - 0x1088u + 4 * core) : 0;
-        std::string name = mem::read_cstr(ld32(thread + 0x5C0));
-        if (cb)
-            LOG("[sfg-scratch] core %u block %08X: bits %08X %08X %08X %08X %08X %08X base %08X +1C %08X cap %08X; thread name '%s'",
-                core, cb, ld32(cb), ld32(cb + 4), ld32(cb + 8), ld32(cb + 12), ld32(cb + 16), ld32(cb + 20), ld32(cb + 0x18), ld32(cb + 0x1C),
-                ld32(cb + 0x20), name.c_str());
-        else LOG("[sfg-scratch] core %u has no control block", core);
-    }
-    uint32_t held = 0;
-    for (auto& [a, s] : g_scratch) if (s.core == core) held += s.size;
-    LOG("[sfg-scratch] core %u: %X bytes refused (thread %08X, lr %08X); this core holds %X bytes in %zu blocks:", core, size, thread, lr, held,
-        (size_t)std::count_if(g_scratch.begin(), g_scratch.end(), [&](auto& e) { return e.second.core == core; }));
-    for (auto& [a, s] : g_scratch)
-        if (s.core == core && g_scratch_lines++ < 60)
-            LOG("[sfg-scratch]   %08X  %5X bytes  thread %08X  lr %08X", a, s.size, s.thread, s.lr);
-}
-extern "C" void hook_02197FF8(Cpu* c) {
-    const uint32_t a = c->r[3], core = c->core, lr = c->lr;
-    f_02197FF8_orig(c);
-    std::lock_guard<std::mutex> lk(g_scratch_m);
-    auto it = g_scratch.find(a);
-    if (it == g_scratch.end()) return;
-    if (it->second.core != core) {
-        if (g_scratch_lines++ < 60)
-            LOG("[sfg-scratch] %08X (%X bytes) allocated on core %u by thread %08X (lr %08X), freed on core %u by thread %08X (lr %08X): leaked",
-                a, it->second.size, it->second.core, it->second.thread, it->second.lr, core, threads::current_thread(), lr);
-        return;  // the game ignored it too: it stays held
-    }
-    g_scratch.erase(it);
+const bool g_sfg_scene_log = [] {
+    if (!std::getenv("SFG_SCENE_LOG")) return false;
+    std::thread([] {
+        uint64_t bytes = 0, calls = 0;
+        for (int t = 2; t <= 1200; t += 2) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            const uint64_t b = g_sfg_read_bytes.load(), n = g_sfg_read_calls.load();
+            const uint32_t sel = ld32(0x10322A70u), idx = ld32(0x103C1BB0u);
+            const uint32_t cam = sel ? 0x1030CF90u : 0x1030DCB0u + idx * 0xD20u;
+            LOG("[sfg-load] t=%4ds read %6.2f MB in %5llu calls | loader %u | camera %s %u state %u", t, (b - bytes) / 1048576.0,
+                (unsigned long long)(n - calls), ld32(0x10351B58u), sel ? "special" : "slot", sel ? 11u : idx, ld32(cam + 0x3F0));
+            bytes = b, calls = n;
+            {  // R8 textures drawn (movie frame planes?): uses in these 2 s and a fingerprint of their memory
+                static std::map<uint32_t, uint64_t> last;
+                gfxvk::sfg_r8_report([](uint32_t a, uint32_t w, uint32_t h, uint32_t pitch, uint32_t tile, uint64_t uses) {
+                    uint32_t fp = 2166136261u;
+                    const uint32_t bytes = std::min<uint32_t>(pitch * h, 4u << 20);
+                    for (uint32_t i = 0; i < bytes; i += 61) fp = (fp ^ ld8(a + i)) * 16777619u;
+                    LOG("[sfg-r8] %08X %ux%u pitch %u tile %u: %llu uses (+%llu), memory fingerprint %08X", a, w, h, pitch, tile,
+                        (unsigned long long)uses, (unsigned long long)(uses - last[a]), fp);
+                    last[a] = uses;
+                });
+            }
+            if (t == 10 || t == 30) {  // the special camera object as Cemu's memory view shows it (16 bytes a row)
+                for (uint32_t a = 0x1030CF60u; a < 0x1030D3C0u; a += 16)
+                    LOG("[sfg-cam] %08X: %08X %08X %08X %08X", a, ld32(a), ld32(a + 4), ld32(a + 8), ld32(a + 12));
+            }
+        }
+    }).detach();
+    return true;
+}();
 }

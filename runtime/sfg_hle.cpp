@@ -2,6 +2,7 @@
 // CaptainToadRecomp provide. Added in the order the game reaches them (build\analysis lists all 264).
 // Built into the full runtime through CT_EXTRA_SOURCES.
 #include "runtime.h"
+#include <atomic>
 
 // ---------------------------------------------------------------- proc_ui
 // The game hands over buffers in which Cafe OS would keep MEM1 and the foreground bucket while the
@@ -39,13 +40,13 @@ struct LockedCache {
 };
 std::unordered_map<uint32_t, LockedCache> g_lc;  // by guest OSThread
 std::mutex g_lc_mutex;
+uint32_t g_lc_next = 0;  // blocks handed out so far
 LockedCache& lc_of(Cpu* c) {
     const uint32_t thread = threads::current_thread();
     LockedCache& lc = g_lc[thread];
     if (!lc.base) {
-        static uint32_t next = 0;
-        if (next >= kLcSlots) fatal("[ct-stop] more than %u threads use the locked cache", kLcSlots);
-        lc.base = 0xFFC00000u + next++ * kLcSize;
+        if (g_lc_next >= kLcSlots) fatal("[ct-stop] more than %u threads use the locked cache", kLcSlots);
+        lc.base = 0xFFC00000u + g_lc_next++ * kLcSize;
         LOG("[sfg-lc] thread %08X (core %u): locked cache at %08X", thread, c->core, lc.base);
     }
     return lc;
@@ -98,11 +99,48 @@ HLE(coreinit, LCStoreDMABlocks) {
 }
 HLE(coreinit, LCWaitDMAQueue) {}  // every transfer above has finished when it returns
 
+// Save states (runtime/sfg_frame.cpp): the locked cache lies outside the memory a state holds, so its
+// blocks (which thread has which, the units in use) and their contents travel in the 'SFGH' section.
+// Blocks handed out after the save keep their place (the next free block never goes back).
+#include "savestate.h"
+void sfg_lc_ss_save(ss::Writer& w) {
+    std::lock_guard<std::mutex> lk(g_lc_mutex);
+    std::vector<std::pair<uint32_t, LockedCache>> v(g_lc.begin(), g_lc.end());
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    w.u32(g_lc_next);
+    w.u32((uint32_t)v.size());
+    for (auto& [thread, lc] : v) { w.u32(thread); w.u32(lc.base); w.u32((uint32_t)lc.enabled); w.bytes(lc.owner, kLcUnits); }
+    w.bytes(host(0xFFC00000u), size_t(g_lc_next) * kLcSize);
+}
+bool sfg_lc_ss_check(ss::Reader& r, std::string& why) {
+    const uint32_t n_blocks = r.u32(), n = r.u32();
+    if (!r.ok || n_blocks > kLcSlots || n > kLcSlots || !r.bytes(nullptr, size_t(n) * (12 + kLcUnits) + size_t(n_blocks) * kLcSize)) {
+        why = "corrupt locked-cache section";
+        return false;
+    }
+    return true;
+}
+void sfg_lc_ss_load(ss::Reader& r) {
+    std::lock_guard<std::mutex> lk(g_lc_mutex);
+    const uint32_t n_blocks = r.u32(), n = r.u32();
+    g_lc.clear();
+    for (uint32_t i = 0; i < n && r.ok; i++) {
+        const uint32_t thread = r.u32();
+        LockedCache& lc = g_lc[thread];
+        lc.base = r.u32();
+        lc.enabled = (int)r.u32();
+        r.bytes(lc.owner, kLcUnits);
+    }
+    r.bytes(host(0xFFC00000u), size_t(n_blocks) * kLcSize);
+    g_lc_next = std::max(g_lc_next, n_blocks);
+}
+
 // ---------------------------------------------------------------- coreinit: file system
 // (client, block, buffer, size, count, position, handle, flags, error mask): a read from a given place
 // in the file. CRI's file reader uses nothing else for the two .cpk archives. Done as the reference's
 // own seek followed by its read, so save-file limits and path handling stay in one place. One thread
 // reads a given handle at a time (CRI's reader thread), so the two steps are not interleaved.
+std::atomic<uint64_t> g_sfg_read_bytes{0}, g_sfg_read_calls{0};  // diagnostic totals (sfg_frame.cpp SFG_SCENE_LOG)
 HLE(coreinit, FSReadFileWithPos) {
     static const PpcFunc set_pos = hle_find("coreinit", "FSSetPosFile"), read = hle_find("coreinit", "FSReadFile");
     if (!set_pos || !read) fatal("[ct-stop] FSSetPosFile / FSReadFile are unavailable for FSReadFileWithPos");
@@ -116,6 +154,7 @@ HLE(coreinit, FSReadFileWithPos) {
     call.r[3] = client; call.r[4] = block; call.r[5] = buffer; call.r[6] = size; call.r[7] = count;
     call.r[8] = handle; call.r[9] = flags; call.r[10] = 0xFFFFFFFFu;
     read(&call);
+    if ((int32_t)call.r[3] > 0) { g_sfg_read_bytes += uint64_t(call.r[3]) * size; g_sfg_read_calls++; }
     ret(c, call.r[3]);
 }
 // Save quota bookkeeping is the console's; files are written when the game writes them.
@@ -278,6 +317,14 @@ uint32_t ap_sum(uint32_t addr, uint32_t size) {
     return h;
 }
 }  // namespace
+// Save states: an aperture is open only inside the game's exposure code, never at the frame start; a
+// save waits until none is (runtime/sfg_frame.cpp sfg_ss_ready). The pool lies in runtime memory.
+bool sfg_ap_ss_ready(std::string& why) {
+    std::lock_guard<std::mutex> lk(g_ap_mu);
+    for (auto& a : g_ap)
+        if (a.used) { why = "a tiling aperture is open"; return false; }
+    return true;
+}
 HLE(gx2, GX2AllocateTilingApertureEx) {
     static const bool verbose = getenv("SFG_APERTURE_LOG") != nullptr;
     static const PpcFunc copy = hle_find("gx2", "GX2CopySurface");

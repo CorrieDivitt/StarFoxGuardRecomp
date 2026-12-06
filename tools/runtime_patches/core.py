@@ -324,3 +324,88 @@ def _fold(pairs):
     return out
 for _name in list(REPLACEMENTS):
     REPLACEMENTS[_name] = _fold(REPLACEMENTS[_name])
+
+# Save states (StarFoxGuardRecomp, 2026-12-06): Star Fox Guard's host-side state (task coroutines, the
+# locked cache, tiling apertures; runtime/sfg_frame.cpp sfg_ss_*) gates a save, travels in its own
+# section 'SFGH' and is checked and put back on a load.
+REPLACEMENTS['src/threads.cpp'].append(
+    ('bool threads_ss_save(ss::Writer& w, std::string& why) {\n    std::lock_guard<std::mutex> lk(g_threads_mutex);\n',
+     '#ifdef CT_FOREIGN_GUEST\nbool sfg_ss_ready(std::string& why);  // runtime/sfg_frame.cpp\n#endif\n'
+     'bool threads_ss_save(ss::Writer& w, std::string& why) {\n'
+     '#ifdef CT_FOREIGN_GUEST\n    if (!sfg_ss_ready(why)) return false;  // a task or aperture is busy: retried on the next frames\n#endif\n'
+     '    std::lock_guard<std::mutex> lk(g_threads_mutex);\n'))
+REPLACEMENTS['src/savestate.cpp'] += [
+    ('void gx2_ss_load(ss::Reader& r);\n',
+     'void gx2_ss_load(ss::Reader& r);\n'
+     '#ifdef CT_FOREIGN_GUEST\n'
+     '// Star Fox Guard host-side state (runtime/sfg_frame.cpp)\n'
+     'void sfg_ss_save(ss::Writer& w);\nbool sfg_ss_check(ss::Reader r, std::string& why);\nvoid sfg_ss_load(ss::Reader r);\n'
+     'constexpr uint32_t kSecSfg = 0x53464748u;  // \'SFGH\'\n'
+     '#endif\n'),
+    ('    payload->b.reserve(512u << 20);\n    put_section(*payload, kSecThreads, threads_w);\n',
+     '    payload->b.reserve(512u << 20);\n    put_section(*payload, kSecThreads, threads_w);\n'
+     '#ifdef CT_FOREIGN_GUEST\n    { Writer sw; sfg_ss_save(sw); put_section(*payload, kSecSfg, sw); }\n#endif\n'),
+    ('    auto* payload=&metadata;\n    put_section(*payload, kSecThreads, threads_w);\n',
+     '    auto* payload=&metadata;\n    put_section(*payload, kSecThreads, threads_w);\n'
+     '#ifdef CT_FOREIGN_GUEST\n    { Writer sw; sfg_ss_save(sw); put_section(*payload, kSecSfg, sw); }\n#endif\n'),
+    ('        ok=ok && threads_ss_check(s->section(kSecThreads),why);\n',
+     '        ok=ok && threads_ss_check(s->section(kSecThreads),why);\n'
+     '#ifdef CT_FOREIGN_GUEST\n        ok=ok && sfg_ss_check(s->section(kSecSfg),why);\n#endif\n'),
+    ('    r = s->section(kSecThreads);\n    threads_ss_load(r);  // last: wakes the parked threads',
+     '#ifdef CT_FOREIGN_GUEST\n    sfg_ss_load(s->section(kSecSfg));\n#endif\n'
+     '    r = s->section(kSecThreads);\n    threads_ss_load(r);  // last: wakes the parked threads'),
+]
+
+# Diagnostic (StarFoxGuardRecomp, 2026-12-06): SFG_FS_LOG=1 logs every file the game opens or looks up,
+# with the result (0 = found; negative = an FS error), to find files the game asks for and does not get.
+REPLACEMENTS['src/hle/fs.cpp'] += [
+    ('HLE(coreinit, FSOpenFile) {\n    ret(c, open_file(mem::read_cstr(arg(c, 2)), mem::read_cstr(arg(c, 3)), arg(c, 4)));\n}\n',
+     'HLE(coreinit, FSOpenFile) {\n    ret(c, open_file(mem::read_cstr(arg(c, 2)), mem::read_cstr(arg(c, 3)), arg(c, 4)));\n'
+     '#ifdef CT_FOREIGN_GUEST\n'
+     '    static const bool sfg_log = getenv("SFG_FS_LOG") != nullptr;\n'
+     '    if (sfg_log) LOG("[sfg-fs] open %s (%s) -> %d", mem::read_cstr(arg(c, 2)).c_str(), mem::read_cstr(arg(c, 3)).c_str(), (int)c->r[3]);\n'
+     '#endif\n}\n'),
+    ('HLE(coreinit, FSGetStat) { ret(c, stat_path(mem::read_cstr(arg(c, 2)), arg(c, 3))); }\n',
+     'HLE(coreinit, FSGetStat) {\n    ret(c, stat_path(mem::read_cstr(arg(c, 2)), arg(c, 3)));\n'
+     '#ifdef CT_FOREIGN_GUEST\n'
+     '    static const bool sfg_log = getenv("SFG_FS_LOG") != nullptr;\n'
+     '    if (sfg_log) LOG("[sfg-fs] stat %s -> %d", mem::read_cstr(arg(c, 2)).c_str(), (int)c->r[3]);\n'
+     '#endif\n}\n'),
+]
+
+# Star Fox Guard diagnostic (2026-12-06, title movie): the first draws of each pixel shader that sample a
+# 1280-wide R8 texture (a CRI Mana movie plane) log their output state: colour target, write mask, blend,
+# alpha test, depth test, viewport. Shows whether the movie quad is drawn invisibly or off target.
+REPLACEMENTS.setdefault('src/gfx/vulkan/draw.cpp', []).extend([
+    ('  auto *s = sampled_texture(r + texbase + unit * 7, sh->dec->textureUsesDepthCompare[unit], reach);\n',
+     '  auto *s = sampled_texture(r + texbase + unit * 7, sh->dec->textureUsesDepthCompare[unit], reach);\n'
+     '  if (!sh->vertex && s && s->width == 1280 && (s->format & 0x3F) == 0x01 && unit == 0) {  // StarFoxGuardRecomp diagnostic: the movie constant\n'
+     '    static uint64_t n = 0;\n'
+     '    if (n++ % 30 == 0 && n < 30 * 40) {\n'
+     '      for (const auto& e : sh->dec->list_remappedUniformEntries_register) {\n'
+     '        const uint32_t* v = r + mmSQ_ALU_CONSTANT0_0 + e.indexOffset / 4; float f4[4]; memcpy(f4, v, 16);\n'
+     '        LOG("[sfg-movie] draw %llu ps const reg +%u -> uf %u: %08X %08X %08X %08X = %.3f %.3f %.3f %.3f", (unsigned long long)n, (unsigned)e.indexOffset, (unsigned)e.mappedIndexOffset, v[0], v[1], v[2], v[3], f4[0], f4[1], f4[2], f4[3]);\n'
+     '      }\n'
+     '      for (const auto& g : sh->dec->list_remappedUniformEntries_bufferGroups) {\n'
+     '        const uint32_t addr = r[mmSQ_PS_UNIFORM_BLOCK_START + g.kcacheBankIdOffset / 4];\n'
+     '        for (const auto& e : g.entries) {\n'
+     '          uint32_t v[4] = {}; if (addr) memcpy(v, mem::ptr(addr + e.indexOffset), 16); float f4[4]; memcpy(f4, v, 16);\n'
+     '          LOG("[sfg-movie] draw %llu ps block %u at %08X +%u -> uf %u: %08X %08X %08X %08X = %.3f %.3f %.3f %.3f (host order)", (unsigned long long)n, (unsigned)g.bufferId, addr, (unsigned)e.indexOffset, (unsigned)e.mappedIndexOffset, v[0], v[1], v[2], v[3], f4[0], f4[1], f4[2], f4[3]);\n'
+     '        }\n'
+     '      }\n'
+     '      if (sh->dec->list_remappedUniformEntries_register.empty() && sh->dec->list_remappedUniformEntries_bufferGroups.empty()) LOG("[sfg-movie] uniform mode %u: no remapped entries", (unsigned)sh->dec->uniformMode);\n'
+     '    }\n'
+     '  }\n'
+     '  if (!sh->vertex && s && s->width == 1280 && (s->format & 0x3F) == 0x01) {  // StarFoxGuardRecomp diagnostic\n'
+     '    static std::set<uint32_t> seen; static int lines = 0;\n'
+     '    const uint32_t ps = r[mmSQ_PGM_START_PS] << 8;\n'
+     '    if (seen.insert(ps).second && lines++ < 8) {\n'
+     '      auto f = [&](uint32_t reg) { float v; memcpy(&v, &r[reg], 4); return v; };\n'
+     '      LOG("[sfg-movie] frame %llu draw %llu ps %08X unit %u tex %08X: CB0 base %08X info %08X | target mask %08X | blend0 %08X color ctl %08X | alpha test %08X ref %.3f | depth ctl %08X | viewport x %.1f+%.1f y %.1f",\n'
+     '          (unsigned long long)R.frame, (unsigned long long)R.drawCount, ps, unit, s->addr, r[0xA010] << 8, r[0xA028],\n'
+     '          r[REGADDR::CB_TARGET_MASK], r[REGADDR::CB_BLEND0_CONTROL], r[REGADDR::CB_COLOR_CONTROL], r[REGADDR::SX_ALPHA_TEST_CONTROL],\n'
+     '          f(REGADDR::SX_ALPHA_REF), r[REGADDR::DB_DEPTH_CONTROL], f(REGADDR::PA_CL_VPORT_XOFFSET), f(REGADDR::PA_CL_VPORT_XSCALE),\n'
+     '          f(REGADDR::PA_CL_VPORT_YSCALE));\n'
+     '    }\n'
+     '  }\n'),
+])

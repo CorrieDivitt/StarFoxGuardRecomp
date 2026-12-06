@@ -673,3 +673,45 @@ REPLACEMENTS['src/gx2/gx2_core.cpp'] = REPLACEMENTS.get('src/gx2/gx2_core.cpp', 
      '        LOG("[copydbg]   formats %03X %ux%u tile %u mip %u slice %u -> %03X %ux%u tile %u mip %u slice %u", ld32(arg(c, 0) + 0x14), ld32(arg(c, 0) + 4),\n'
      '            ld32(arg(c, 0) + 8), ld32(arg(c, 0) + 0x30), arg(c, 1), arg(c, 2), ld32(arg(c, 3) + 0x14), ld32(arg(c, 3) + 4), ld32(arg(c, 3) + 8),\n'
      '            ld32(arg(c, 3) + 0x30), arg(c, 4), arg(c, 5));\n'),]
+
+# Star Fox Guard diagnostic (2026-12-06, title-movie investigation): every one-byte-per-pixel (R8, GX2
+# format 0x001) texture at least 320 wide that a draw samples is recorded with its use count; runtime/
+# sfg_frame.cpp (SFG_SCENE_LOG=1) reports them every 2 s with a fingerprint of their guest memory, to see
+# whether CRI Mana writes movie frames (fingerprint changes) and whether the game draws them (uses rise).
+REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'].append(
+    ('Surface* sampled_texture(const uint32_t* w, bool isDepthSampler, uint32_t maxLevels) {\n',
+     'namespace sfg_r8 {  // StarFoxGuardRecomp diagnostic\n'
+     'struct Plane { uint32_t w, h, pitch, tile; uint64_t uses; };\n'
+     'static std::mutex m; static std::map<uint32_t, Plane> planes;\n'
+     '}\n'
+     'void sfg_r8_report(void (*cb)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t)) {\n'
+     '    std::lock_guard<std::mutex> lk(sfg_r8::m);\n'
+     '    for (auto& [a, p] : sfg_r8::planes) cb(a, p.w, p.h, p.pitch, p.tile, p.uses);\n'
+     '}\n'
+     'Surface* sampled_texture(const uint32_t* w, bool isDepthSampler, uint32_t maxLevels) {\n'))
+REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'].append(
+    ('    d.format = (uint32_t)LatteTexture_ReconstructGX2Format(w1, w4);\n    d.dim = (uint32_t)dim;\n',
+     '    d.format = (uint32_t)LatteTexture_ReconstructGX2Format(w1, w4);\n    d.dim = (uint32_t)dim;\n'
+     '    if ((d.format & 0x3F) == 0x01 && width >= 320) {  // StarFoxGuardRecomp diagnostic (sfg_r8)\n'
+     '        std::lock_guard<std::mutex> lk(sfg_r8::m);\n'
+     '        auto& p = sfg_r8::planes[addr];\n'
+     '        p.w = width, p.h = height, p.pitch = pitch, p.tile = (uint32_t)tileMode, p.uses++;\n'
+     '    }\n'))
+REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'].append(
+    ('#include <set>  // StarFoxGuardRecomp: [sfg-surface]\n', '#include <set>  // StarFoxGuardRecomp: [sfg-surface]\n#include <map>  // StarFoxGuardRecomp: sfg_r8\n'))
+
+
+# Star Fox Guard diagnostic (2026-12-06, title movie): SFG_DUMP_PS=<hex address>[,...] writes the GLSL that a
+# pixel shader translates to into captures/ps_<address>.glsl (the movie's colour conversion is 3E8CE400).
+REPLACEMENTS['src/gfx/vulkan/shaders.cpp'] = [
+    ('    shader.glsl = shader.dec->strBuf_shaderSource->c_str();\n',
+     '    shader.glsl = shader.dec->strBuf_shaderSource->c_str();\n'
+     '    if (const char* want = getenv("SFG_DUMP_PS"); want && !vertex) {  // StarFoxGuardRecomp diagnostic\n'
+     '        char hex[16]; snprintf(hex, sizeof hex, "%08X", address);\n'
+     '        if (strstr(want, hex)) {\n'
+     '            std::string path = std::string("captures/ps_") + hex + ".glsl";\n'
+     '            if (FILE* f = fopen(path.c_str(), "w")) { fputs(shader.glsl.c_str(), f); fclose(f); }\n'
+     '            fprintf(stderr, "[sfg-ps] pixel shader %08X written to %s\\n", address, path.c_str());\n'
+     '        }\n'
+     '    }\n'),
+]
