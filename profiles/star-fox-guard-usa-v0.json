@@ -1,0 +1,11 @@
+{
+  "name": "SFG-USA-v0",
+  "title_id": "00050000101bec00",
+  "update_title_id": "0005000e101bec00",
+  "update_version": 0,
+  "rpx": "PRJ_031.rpx",
+  "rpx_sha256": "2eca3bb292b66688f007cad5075417493d6323c4670b25bd8b66a2f5ca72f067",
+  "hooks": [],
+  "status": "translates-not-built",
+  "hook_notes": {}
+}
