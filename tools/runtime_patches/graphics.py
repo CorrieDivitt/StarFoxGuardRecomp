@@ -648,3 +648,28 @@ REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'] = REPLACEMENTS.get('src/gfx/vulkan/s
      _ct_drc_shape[0] + '    for (uint32_t w = 854, h = 480; w >= 32; w >>= 1, h >>= 1)\n'
      '        if ((width == w || width == w + 1) && height == h) return false;\n' + _ct_drc_shape[1]),
 ]
+
+# Star Fox Guard diagnostic: every distinct surface kind the game creates (GX2 format, tile mode, render
+# target or texture, depth or colour), logged once with its first size and address, to find which
+# format the 3D picture's wrong colours come from.
+REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'].append(
+    ('    auto s=std::make_unique<Surface>();\n',
+     '    {  // StarFoxGuardRecomp: [sfg-surface] one line per distinct kind\n'
+     '        static std::mutex m; static std::set<uint64_t> seen; std::lock_guard<std::mutex> lk(m);\n'
+     '        const uint64_t key=(uint64_t(d.format)<<32)|(uint64_t(d.tileMode)<<8)|(uint64_t(forRendering)<<1)|uint64_t(d.isDepth);\n'
+     '        if(seen.insert(key).second)\n'
+     '            LOG("[sfg-surface] format %03X tile %u %s%s %ux%u x%u mips %u dim %u at %08X",d.format,d.tileMode,forRendering?"render target":"texture",\n'
+     '                d.isDepth?" (depth)":"",d.width,d.height,d.slices,d.mips,d.dim,d.addr);\n'
+     '    }\n'
+     '    auto s=std::make_unique<Surface>();\n'))
+
+REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'].insert(0, ('#include "background_shaders.h"\n', '#include "background_shaders.h"\n' + '#include <mutex>\n#include <set>  // StarFoxGuardRecomp: [sfg-surface]\n'))
+
+# Star Fox Guard diagnostic: WWHD_COPYDBG=1 also prints both surfaces' GX2 formats and sizes.
+REPLACEMENTS['src/gx2/gx2_core.cpp'] = REPLACEMENTS.get('src/gx2/gx2_core.cpp', []) + [
+    ('            threads::current_thread(), c->lr, arg(c, 0), ld32(arg(c, 0) + 0x24), arg(c, 3), ld32(arg(c, 3) + 0x24), ld32(arg(c, 3) + 0x20));\n',
+     '            threads::current_thread(), c->lr, arg(c, 0), ld32(arg(c, 0) + 0x24), arg(c, 3), ld32(arg(c, 3) + 0x24), ld32(arg(c, 3) + 0x20));\n'
+     '    if (dbg)  // StarFoxGuardRecomp\n'
+     '        LOG("[copydbg]   formats %03X %ux%u tile %u mip %u slice %u -> %03X %ux%u tile %u mip %u slice %u", ld32(arg(c, 0) + 0x14), ld32(arg(c, 0) + 4),\n'
+     '            ld32(arg(c, 0) + 8), ld32(arg(c, 0) + 0x30), arg(c, 1), arg(c, 2), ld32(arg(c, 3) + 0x14), ld32(arg(c, 3) + 4), ld32(arg(c, 3) + 8),\n'
+     '            ld32(arg(c, 3) + 0x30), arg(c, 4), arg(c, 5));\n'),]

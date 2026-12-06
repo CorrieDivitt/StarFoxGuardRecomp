@@ -203,3 +203,124 @@ REPLACEMENTS['src/motion/motion.cpp'] = [
     ('float default_sensitivity(int source) { return source == kDevice ? 1.0f : Tuning::kDefaultSensitivity; }\n',
      'float default_sensitivity(int source) { return source == kDevice ? 1.5f : Tuning::kDefaultSensitivity; }  // CaptainToadRecomp (reference: 1.0)\n'),
 ]
+
+# Star Fox Guard: when the game's main thread returns (the game decided to quit), write the last
+# function entries of every thread if WWHD_TRACE_FUNCS=1 is set, as a crash does (captures/trace_dump.txt).
+REPLACEMENTS['src/main.cpp'].append(
+    ('        LOG("[boot] game main thread returned");\n',
+     '        LOG("[boot] game main thread returned");\n'
+     '        if (g_ppc_trace) { FILE* f = fopen("captures/trace_dump.txt", "w"); if (f) { trace_dump(f, 3000); fclose(f); LOG("[boot] wrote captures/trace_dump.txt"); } }  // StarFoxGuardRecomp\n'))
+
+# Star Fox Guard: OSMutex hand-over. The reference's unlock frees the mutex and wakes one waiter, but the
+# waiter must first get its emulated core back, and a thread that locks and unlocks in a tight polling
+# loop (the engine's main thread while its file and sound threads start) takes the mutex again long
+# before that: the waiters starved and start-up hung. On the console the woken thread runs at once
+# (it has a higher priority or its own core). Here an unlock with threads waiting reserves the mutex
+# for them: nobody else can take it until one of the waiters has.
+REPLACEMENTS.setdefault('src/threads.cpp', []).extend([
+    ('    const void* owner = nullptr;\n    int count = 0;\n};\nstatic ObjTable<HMutex> g_mutexes;\n',
+     '    const void* owner = nullptr;\n    int count = 0;\n    int waiting = 0;  // StarFoxGuardRecomp: threads inside mutex_lock\'s wait\n};\n'
+     'static const char kMutexReserved = 0;  // owner while an unlocked mutex is kept for its waiters\n'
+     'static ObjTable<HMutex> g_mutexes;\n'),
+    ('    if (mx->owner == self) { mx->count++; return; }\n'
+     '    park_wait(lk, mx->cv, [&] { return mx->owner == nullptr; }, W_MUTEX, addr);\n',
+     '    if (mx->owner == self) { mx->count++; return; }\n'
+     '    if (mx->owner == nullptr) { mx->owner = self; mx->count = 1; return; }\n'
+     '    mx->waiting++;\n'
+     '    park_wait(lk, mx->cv, [&] { return mx->owner == nullptr || mx->owner == &kMutexReserved; }, W_MUTEX, addr);\n'
+     '    mx->waiting--;\n'),
+    ('        if (--mx->count > 0) return;\n        mx->owner = nullptr;\n        mx->count = 0;\n    }\n    mx->cv.notify_one();\n',
+     '        if (--mx->count > 0) return;\n        mx->owner = mx->waiting > 0 ? &kMutexReserved : nullptr;  // StarFoxGuardRecomp\n        mx->count = 0;\n    }\n    mx->cv.notify_one();\n'),
+])
+
+# Star Fox Guard diagnostic (SFG_MUTEX_LOG=1): each mutex remembers who took it and from where; a thread
+# that has to wait logs the mutex, itself and the holder (first 200 waits).
+REPLACEMENTS['src/threads.cpp'].extend([
+    ('    int waiting = 0;  // StarFoxGuardRecomp: threads inside mutex_lock\'s wait\n};\n',
+     '    int waiting = 0;  // StarFoxGuardRecomp: threads inside mutex_lock\'s wait\n'
+     '    uint32_t owner_thread = 0, owner_lr = 0;  // guest OSThread and return address of the holder (SFG_MUTEX_LOG)\n};\n'
+     'static void sfg_mutex_took(HMutex* mx) {\n'
+     '    Cpu* c = threads::current();\n'
+     '    mx->owner_thread = threads::current_thread();\n'
+     '    mx->owner_lr = c ? c->lr : 0;\n'
+     '}\n'
+     'static void sfg_mutex_waits(HMutex* mx, uint32_t addr) {\n'
+     '    static const bool on = getenv("SFG_MUTEX_LOG") != nullptr;\n'
+     '    static std::atomic<int> lines{0};\n'
+     '    if (!on || lines++ >= 200) return;\n'
+     '    Cpu* c = threads::current();\n'
+     '    LOG("[sfg-mutex] %08X: thread %08X (lr %08X, core %u) waits; held %d deep by thread %08X (lr %08X)%s", addr,\n'
+     '        threads::current_thread(), c ? c->lr : 0, c ? c->core : 9, mx->count, mx->owner_thread, mx->owner_lr,\n'
+     '        mx->owner == nullptr ? " [free]" : "");\n'
+     '}\n'),
+    ('    if (mx->owner == nullptr) { mx->owner = self; mx->count = 1; return; }\n'
+     '    mx->waiting++;\n',
+     '    if (mx->owner == nullptr) { mx->owner = self; mx->count = 1; sfg_mutex_took(mx); return; }\n'
+     '    sfg_mutex_waits(mx, addr);\n'
+     '    mx->waiting++;\n'),
+    ('    mx->waiting--;\n    mx->owner = self;\n    mx->count = 1;\n}\n',
+     '    mx->waiting--;\n    mx->owner = self;\n    mx->count = 1;\n    sfg_mutex_took(mx);\n}\n'),
+])
+
+# Star Fox Guard: the guest OSMutex must show its owner and lock count. The reference keeps a mutex's
+# state on the host only and leaves the structure in game memory untouched (apart from the tag). The
+# CRI library in this game reads the count field itself: its unlock helper (0x02939550) calls
+# OSUnlockMutex only "if (mutex->count > 0)", so with the field always 0 it never unlocked anything and
+# the first two threads that needed a mutex the main thread had used waited for ever. Cafe OS layout:
+# owner (OSThread*) at +0x1C, count at +0x20. Only the three OSMutex calls write the fields: the
+# runtime's internal locks (__ghs*) use small or fake addresses.
+REPLACEMENTS['src/threads.cpp'].extend([
+    ('HLE(coreinit, OSLockMutex) { mutex_lock(arg(c, 0)); }\n',
+     'static void sfg_mutex_locked(uint32_t m) { st32(m + 0x20, ld32(m + 0x20) + 1); st32(m + 0x1C, threads::current_thread()); }\n'
+     'HLE(coreinit, OSLockMutex) { mutex_lock(arg(c, 0)); sfg_mutex_locked(arg(c, 0)); }  // StarFoxGuardRecomp: guest fields\n'),
+    ('HLE(coreinit, OSTryLockMutex) { ret(c, mutex_trylock(arg(c, 0))); }\n',
+     'HLE(coreinit, OSTryLockMutex) { const uint32_t m = arg(c, 0); const bool ok = mutex_trylock(m); if (ok) sfg_mutex_locked(m); ret(c, ok); }\n'),
+    ('HLE(coreinit, OSUnlockMutex) { mutex_unlock(arg(c, 0)); }\n',
+     'HLE(coreinit, OSUnlockMutex) {\n'
+     '    const uint32_t m = arg(c, 0), depth = ld32(m + 0x20);  // still held by this thread: nobody else writes them\n'
+     '    if (depth) { st32(m + 0x20, depth - 1); if (depth == 1) st32(m + 0x1C, 0); }\n'
+     '    mutex_unlock(m);\n'
+     '}\n'),
+])
+
+REPLACEMENTS['src/threads.cpp'].append(
+    ('    st32(arg(c, 0), 0x6D557458);  // "mUtX"\n',
+     '    st32(arg(c, 0), 0x6D557458);  // "mUtX"\n'
+     '    st32(arg(c, 0) + 0x1C, 0); st32(arg(c, 0) + 0x20, 0);  // StarFoxGuardRecomp: owner and count start clear\n'))
+
+
+# Star Fox Guard: a draw whose shader samples a texture unit the game left without a texture (address 0)
+# or with one the renderer cannot make. The reference stops the game ("missing sampled texture"); the
+# console would read whatever memory the unit points at. Here the last texture resolved for the same
+# kind of sampler stands in (the reference's own WWHD_DSWEEP stand-in, now always on), and the first
+# cases are logged with the unit's texture words.
+REPLACEMENTS.setdefault('src/gfx/vulkan/draw.cpp', []).extend([
+    ('  if (!s && sweep && standIn[depthCompare].surface) {\n',
+     '  if (!s && standIn[depthCompare].surface) {  // StarFoxGuardRecomp: always, not only for WWHD_DSWEEP\n'
+     '    static std::atomic<int> logged{0};\n'
+     '    if (logged++ < 8)\n'
+     '      LOG("[sfg-tex] %s shader %016llX unit %u has no usable texture (words %08X %08X %08X %08X %08X %08X %08X): last texture stands in",\n'
+     '          sh->vertex ? "vertex" : "pixel", (unsigned long long)sh->key, unit, words[0], words[1], words[2], words[3], words[4], words[5], words[6]);\n'),
+    ('  if (sweep) { standIn[depthCompare].surface = s; memcpy(standIn[depthCompare].words, words, sizeof standIn[depthCompare].words); }\n',
+     '  { standIn[depthCompare].surface = s; memcpy(standIn[depthCompare].words, words, sizeof standIn[depthCompare].words); }  // StarFoxGuardRecomp\n'),
+])
+
+
+
+
+
+# A later change to text that an earlier change of this file introduced is folded into that earlier
+# change. tools/patch_runtime.py skips a change whose result is already in the file and otherwise needs
+# its original text exactly once; an unfolded chain would satisfy neither after the first run.
+def _fold(pairs):
+    out = []
+    for old, new in pairs:
+        for i, (first_old, first_new) in enumerate(out):
+            if old in first_new:
+                out[i] = (first_old, first_new.replace(old, new))
+                break
+        else:
+            out.append((old, new))
+    return out
+for _name in list(REPLACEMENTS):
+    REPLACEMENTS[_name] = _fold(REPLACEMENTS[_name])

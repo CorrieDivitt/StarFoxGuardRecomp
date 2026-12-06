@@ -5,7 +5,13 @@
   "update_version": 0,
   "rpx": "PRJ_031.rpx",
   "rpx_sha256": "2eca3bb292b66688f007cad5075417493d6323c4670b25bd8b66a2f5ca72f067",
-  "hooks": [],
+  "hooks": [
+    "02197DB4",
+    "02197FF8"
+  ],
   "status": "translates-not-built",
-  "hook_notes": {}
+  "hook_notes": {
+    "02197DB4": "per-core scratch allocator (r3 size; 64-byte units in the core's locked-cache block, bitmap; returns 0 when full): diagnostic hook (runtime/sfg_frame.cpp)",
+    "02197FF8": "its free (r3 address, r4 size; ignored unless the address is in the calling core's block): diagnostic hook (runtime/sfg_frame.cpp)"
+  }
 }

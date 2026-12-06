@@ -25,7 +25,7 @@ brew_prefix=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
 # Strict HLE stops at the first missing import; foreign-guest mode keeps the reference game's addresses out.
 # The Objective-C++ host and Metal renderer include guest_addr.h too, so they get the same flags.
 task_flags='-DCT_DIAGNOSTIC_STRICT_HLE=1 -DCT_FOREIGN_GUEST=1'
-task_extra="$task_root/runtime/fast_mutex.cpp;$task_root/runtime/mcp.cpp;$task_root/runtime/reference_hle.cpp;$task_root/runtime/sfg_frame.cpp"
+task_extra="$task_root/runtime/fast_mutex.cpp;$task_root/runtime/mcp.cpp;$task_root/runtime/reference_hle.cpp;$task_root/runtime/sfg_frame.cpp;$task_root/runtime/sfg_hle.cpp"
 cmake -S "$task_root/upstream" -B "$task_build" -G Ninja \
     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_OBJCXX_COMPILER=clang++ \
     -DCMAKE_BUILD_TYPE=Release \

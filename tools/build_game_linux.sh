@@ -32,7 +32,7 @@ done
 # Strict HLE stops at the first missing import; foreign-guest mode keeps Wind Waker HD addresses out.
 task_flags='-DCT_DIAGNOSTIC_STRICT_HLE=1 -DCT_FOREIGN_GUEST=1'
 task_extra=
-for task_source in fast_mutex.cpp mcp.cpp reference_hle.cpp sfg_frame.cpp; do
+for task_source in fast_mutex.cpp mcp.cpp reference_hle.cpp sfg_frame.cpp sfg_hle.cpp; do
     task_extra="$task_extra${task_extra:+;}$task_root/runtime/$task_source"
 done
 set -- -S "$task_root/upstream" -B "$task_build" -G Ninja \

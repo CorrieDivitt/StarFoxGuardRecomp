@@ -61,7 +61,7 @@ python3 "$task_root/tools/patch_runtime.py" "$task_upstream" --gen "$task_gen"
 task_flags='-DCT_DIAGNOSTIC_STRICT_HLE=1 -DCT_FOREIGN_GUEST=1'
 if [ "${CPU:-generic}" != generic ]; then task_flags="$task_flags -mcpu=$CPU"; fi
 task_extra=
-for task_source in fast_mutex.cpp mcp.cpp reference_hle.cpp sfg_frame.cpp; do
+for task_source in fast_mutex.cpp mcp.cpp reference_hle.cpp sfg_frame.cpp sfg_hle.cpp; do
     task_extra="$task_extra${task_extra:+;}$task_root/runtime/$task_source"
 done
 mkdir -p "$task_build"

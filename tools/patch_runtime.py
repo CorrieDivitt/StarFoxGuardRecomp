@@ -35,6 +35,205 @@ for _area in (core, graphics, ui, android):
 
 # Exports that read state private to a reference source file are appended to that file.
 APPENDS = {
+    'src/threads.cpp': '''
+// ---- Captain Toad additions (StarFoxGuardRecomp tools/patch_runtime.py): OSCoroutine
+// A coroutine is a saved set of registers; OSSwitchCoroutine(from, to) saves the running context into
+// `from` and continues wherever `to` was saved (or at the entry OSInitCoroutine gave it). PlatinumGames'
+// job system runs every job as one. Translated code keeps its state on the host stack, so each guest
+// context here is a host stack: a host thread that runs only while it holds the baton. A switch hands
+// the baton to the target's host thread (started on first use) and waits for its own turn. The thread
+// that runs a context always acts as the guest thread that switched to it (its OSThread, its core).
+// A context re-initialised while parked starts over at its new entry (its old host frames are unwound).
+namespace sfg_co {
+constexpr uint32_t kRestart = 0x5FC0C0DEu;  // GuestExit value that unwinds a parked context
+struct Ctx {
+    std::mutex m;
+    std::condition_variable cv;
+    bool go = false;           // this context holds the baton
+    bool coroutine = false;    // a host thread of ours (else a guest thread's own stack)
+    bool restart = false;      // start over at entry/stack when next resumed
+    uint32_t entry = 0, stack = 0;
+    HostThread* ht = nullptr;  // the guest thread to act as when it runs
+    Cpu* cpu = nullptr;        // this context's registers
+};
+static std::mutex g_m;
+static std::unordered_map<uint32_t, Ctx*> g_saved;                          // OSCoroutine -> context saved in it
+static std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> g_init;  // OSCoroutine -> entry, stack
+static thread_local Ctx* t_ctx = nullptr;
+static std::atomic<int> g_threads{0};
+
+static void adopt(Ctx* x) {  // on x's host thread, before it runs guest code
+    t_self = x->ht;
+    t_cpu = x->cpu;
+    x->cpu->thread = x->ht;
+    if (x->ht) x->cpu->core = x->ht->holds_core ? x->ht->held_core : x->ht->core;
+}
+static void wait_turn(Ctx* x) {
+    std::unique_lock<std::mutex> lk(x->m);
+    x->cv.wait(lk, [&] { return x->go; });
+}
+static void give_turn(Ctx* x, HostThread* who) {
+    {
+        std::lock_guard<std::mutex> lk(x->m);
+        x->ht = who;
+        x->go = true;
+    }
+    x->cv.notify_one();
+}
+static void run(Ctx* x) {
+    host::set_thread_name("coroutine");
+    for (;;) {
+        wait_turn(x);
+        adopt(x);
+        x->cpu->r[1] = x->stack;
+        x->restart = false;
+        try {
+            guest_call(x->cpu, x->entry);
+            LOG("[sfg-co] coroutine entry %08X returned; context parked", x->entry);
+        } catch (const GuestExit& e) {
+            if (e.value != kRestart) throw;
+        }
+        // parked for good unless re-initialised: wait for a restart request
+        if (!x->restart) {
+            std::unique_lock<std::mutex> lk(x->m);
+            x->go = false;
+            x->cv.wait(lk, [&] { return x->go && x->restart; });
+        }
+    }
+}
+#ifdef _WIN32
+static DWORD WINAPI run_win(void* p) { run((Ctx*)p); return 0; }
+#else
+static void* run_posix(void* p) { run((Ctx*)p); return nullptr; }
+#endif
+static void start(Ctx* x) {
+    const int n = ++g_threads;
+    if (n <= 8 || (n & (n - 1)) == 0) LOG("[sfg-co] coroutine host thread %d (entry %08X)", n, x->entry);
+#ifdef _WIN32
+    HANDLE h = CreateThread(nullptr, 64 << 20, run_win, x, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!h) fatal("cannot create a coroutine host thread (error=%lu)", GetLastError());
+    CloseHandle(h);
+#else
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 << 20);
+    pthread_t pt;
+    pthread_create(&pt, &attr, run_posix, x);
+    pthread_attr_destroy(&attr);
+    pthread_detach(pt);
+#endif
+}
+}  // namespace sfg_co
+
+// (coroutine, entry, stack top)
+HLE(coreinit, OSInitCoroutine) {
+    using namespace sfg_co;
+    std::lock_guard<std::mutex> lk(g_m);
+    g_init[arg(c, 0)] = {arg(c, 1), arg(c, 2)};
+    auto it = g_saved.find(arg(c, 0));
+    if (it != g_saved.end() && !it->second->coroutine) g_saved.erase(it);  // a guest thread's own stack cannot start over
+}
+// (current, next)
+HLE(coreinit, OSSwitchCoroutine) {
+    using namespace sfg_co;
+    const uint32_t from = arg(c, 0), to = arg(c, 1);
+    if (!t_ctx) {
+        t_ctx = new Ctx();
+        t_ctx->cpu = c;
+    }
+    Ctx* me = t_ctx;
+    HostThread* who = t_self;
+    Ctx* target = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_m);
+        if (from) g_saved[from] = me;
+        auto in = g_init.find(to);
+        auto it = g_saved.find(to);
+        if (it != g_saved.end()) target = it->second;
+        if (in != g_init.end()) {  // initialised since it was last saved (or never saved): start at the entry
+            if (!target || !target->coroutine) {
+                target = new Ctx();
+                target->coroutine = true;
+                target->cpu = new Cpu(*c);  // r2, r13, GQRs and FPSCR as the caller has them
+                target->entry = in->second.first;
+                target->stack = in->second.second;
+                g_saved[to] = target;
+                g_init.erase(in);
+                me->go = false;
+                start(target);
+                give_turn(target, who);
+                goto wait;
+            }
+            target->entry = in->second.first;
+            target->stack = in->second.second;
+            target->restart = true;
+            *target->cpu = *c;
+            g_init.erase(in);
+        }
+    }
+    if (!target) {
+        LOG("[sfg-co] OSSwitchCoroutine(%08X, %08X): nothing saved in the target; returning", from, to);
+        return;
+    }
+    if (target == me) return;
+    me->go = false;
+    give_turn(target, who);
+wait:
+    wait_turn(me);
+    adopt(me);
+    if (me->restart) throw GuestExit{kRestart};
+}
+
+// OSCondition (StarFoxGuardRecomp). OSWaitCond(cond, mutex): release the mutex (all levels), sleep until
+// the next OSSignalCond, take the mutex back at the same depth. OSSignalCond wakes every waiter, as on
+// Cafe OS. A signal sent between the release and the sleep is not lost: the waiter takes a ticket first.
+struct HCond {
+    std::mutex m;
+    std::condition_variable cv;
+    uint64_t seq = 0;
+};
+static ObjTable<HCond> g_conds;
+HLE(coreinit, OSInitCond) {
+    HCond* k = g_conds.get(arg(c, 0));
+    { std::lock_guard<std::mutex> lk(k->m); k->seq++; }
+    k->cv.notify_all();
+}
+HLE(coreinit, OSSignalCond) {
+    HCond* k = g_conds.get(arg(c, 0));
+    { std::lock_guard<std::mutex> lk(k->m); k->seq++; }
+    k->cv.notify_all();
+}
+HLE(coreinit, OSWaitCond) {
+    const uint32_t cond = arg(c, 0), m = arg(c, 1);
+    HCond* k = g_conds.get(cond);
+    uint64_t ticket;
+    { std::lock_guard<std::mutex> lk(k->m); ticket = k->seq; }
+    HMutex* mx = g_mutexes.get(m);
+    int depth;
+    {
+        std::lock_guard<std::mutex> lk(mx->m);
+        depth = mx->count > 0 ? mx->count : 1;
+        mx->count = 1;  // mutex_unlock below then releases it completely
+    }
+    st32(m + 0x20, 0);
+    st32(m + 0x1C, 0);
+    mutex_unlock(m);
+    {
+        std::unique_lock<std::mutex> lk(k->m);
+        park_wait(lk, k->cv, [&] { return k->seq != ticket; }, W_EVENT, cond);
+    }
+    mutex_lock(m);
+    { std::lock_guard<std::mutex> lk(mx->m); mx->count = depth; }
+    st32(m + 0x20, depth);
+    st32(m + 0x1C, threads::current_thread());
+}
+// (thread, priority 0..31): returns TRUE. The scheduler picks it up at the thread's next turn.
+HLE(coreinit, OSSetThreadPriority) {
+    st32(arg(c, 0) + osthread::kBasePrio, arg(c, 1));
+    if (HostThread* ht = host_thread(arg(c, 0))) ht->prio = (int)arg(c, 1);
+    ret(c, 1);
+}
+''',
     'src/hle/ax.cpp': '''
 // ---- Captain Toad additions (CaptainToadRecomp tools/patch_runtime.py), following Cemu ax_aux.cpp
 HLE(snd_core, AXGetAuxCallback) {
@@ -48,11 +247,34 @@ HLE(snd_core, AXGetAuxCallback) {
     if (arg(c, 4)) st32(arg(c, 4), user);
     ret(c, 0);
 }
+
+// ---- Star Fox Guard (StarFoxGuardRecomp)
+HLE(snd_core, AXIsInit) { ret(c, g_running ? 1 : 0); }
+// The older single frame callback (Wwise's sink uses it): runs every audio frame like an application
+// frame callback; registering returns the one it replaces.
+HLE(snd_core, AXRegisterFrameCallback) {
+    static uint32_t current = 0;
+    std::lock_guard<std::mutex> lk(g_ax_mutex);
+    const uint32_t previous = current;
+    for (uint32_t& cb : g_app_frame_cb)
+        if (previous && cb == previous) { cb = 0; break; }
+    current = arg(c, 0);
+    if (current)
+        for (uint32_t& cb : g_app_frame_cb)
+            if (!cb) { cb = current; break; }
+    ret(c, previous);
+}
 ''',
     'src/gx2/gx2_core.cpp': '''
 // ---- Captain Toad additions (CaptainToadRecomp tools/patch_runtime.py)
 HLE(gx2, GX2GetDisplayListWriteStatus) { ret(c, recording() != nullptr); }  // this thread records a display list
 HLE(gx2, GX2SetDefaultState) { set_default_state(); }                 // the state GX2Init establishes
+
+// ---- Star Fox Guard (StarFoxGuardRecomp)
+// GX2R resources are allocated by the runtime itself, so the game's allocator pair is never called.
+HLE(gx2, GX2RSetAllocator) { LOG("[sfg-gx2] GX2RSetAllocator(%08X, %08X): the runtime allocates GX2R resources itself", arg(c, 0), arg(c, 1)); }
+HLE(gx2, GX2RSetDebugOptions) {}
+HLE(gx2, GX2GetSwapInterval) { ret(c, g_swap_interval); }
 ''',
     'src/gx2/gx2_state.cpp': '''
 // ---- Captain Toad additions (CaptainToadRecomp tools/patch_runtime.py), following Cemu GX2_State.cpp
@@ -104,6 +326,107 @@ HLE(gx2, GX2SaveStreamOutContext) { gx2::emit(gx2::OP_STREAMOUT_UPDATE, {arg(c, 
 HLE(gx2, GX2SetTessellation) {}
 HLE(gx2, GX2SetMaxTessellationLevel) { set_reg(mmVGT_HOS_MAX_TESS_LEVEL, gx2::fbits(fa(c, 0))); }
 HLE(gx2, GX2SetMinTessellationLevel) { set_reg(mmVGT_HOS_MIN_TESS_LEVEL, gx2::fbits(fa(c, 0))); }
+
+// ---- Star Fox Guard (StarFoxGuardRecomp): the GX2Init...Reg family builds a register value in game memory
+// for a later GX2Set...Reg; PlatinumGames' engine prepares all its render states this way. Packing as in
+// the GX2Set... functions above; layouts as their ...Reg readers expect.
+static uint32 sfg_stack_arg(Cpu* c, int i) { return ld32(c->r[1] + 8 + 4 * i); }  // i-th argument past r10
+HLE(gx2, GX2InitAlphaTestReg) {  // (reg, enable, func, ref)
+    LATTE_SX_ALPHA_TEST_CONTROL ctrl;
+    ctrl.set_ALPHA_FUNC((LATTE_SX_ALPHA_TEST_CONTROL::E_ALPHA_FUNC)arg(c, 2));
+    ctrl.set_ALPHA_TEST_ENABLE(arg(c, 1) != 0);
+    LATTE_SX_ALPHA_REF ref;
+    ref.set_ALPHA_TEST_REF(fa(c, 0));
+    st32(arg(c, 0), ctrl.getRawValue());
+    st32(arg(c, 0) + 4, ref.getRawValue());
+}
+HLE(gx2, GX2InitColorControlReg) {  // (reg, logicOp, blendMask, multiWrite, colorWrite)
+    LATTE_CB_COLOR_CONTROL r;
+    r.set_MULTIWRITE_ENABLE(arg(c, 3) != 0);
+    r.set_SPECIAL_OP(arg(c, 4) == 0 ? LATTE_CB_COLOR_CONTROL::E_SPECIALOP::DISABLE : LATTE_CB_COLOR_CONTROL::E_SPECIALOP::NORMAL);
+    r.set_BLEND_MASK(arg(c, 2));
+    r.set_ROP((LATTE_CB_COLOR_CONTROL::E_LOGICOP)arg(c, 1));
+    st32(arg(c, 0), r.getRawValue());
+}
+HLE(gx2, GX2InitBlendControlReg) {  // (reg, target, colorSrc, colorDst, colorFunc, separateAlpha, alphaSrc, alphaDst, alphaFunc)
+    LATTE_CB_BLENDN_CONTROL r;
+    using BF = LATTE_CB_BLENDN_CONTROL::E_BLENDFACTOR;
+    using CF = LATTE_CB_BLENDN_CONTROL::E_COMBINEFUNC;
+    r.set_COLOR_SRCBLEND((BF)arg(c, 2));
+    r.set_COLOR_DSTBLEND((BF)arg(c, 3));
+    r.set_COLOR_COMB_FCN((CF)arg(c, 4));
+    r.set_SEPARATE_ALPHA_BLEND(arg(c, 5) != 0);
+    r.set_ALPHA_SRCBLEND((BF)arg(c, 6));
+    r.set_ALPHA_DSTBLEND((BF)arg(c, 7));
+    r.set_ALPHA_COMB_FCN((CF)sfg_stack_arg(c, 0));
+    st32(arg(c, 0), arg(c, 1));
+    st32(arg(c, 0) + 4, r.getRawValue());
+}
+HLE(gx2, GX2InitTargetChannelMasksReg) {  // (reg, mask of target 0 .. 7)
+    uint32 m = 0;
+    for (int i = 0; i < 7; i++) m |= (arg(c, 1 + i) & 0xF) << (4 * i);
+    m |= (sfg_stack_arg(c, 0) & 0xF) << 28;
+    st32(arg(c, 0), m);
+}
+HLE(gx2, GX2SetTargetChannelMasksReg) { set_reg(REGADDR::CB_TARGET_MASK, ld32(arg(c, 0))); }
+HLE(gx2, GX2InitDepthStencilControlReg) {
+    // (reg, depthTest, depthWrite, depthFunc, stencilTest, backStencilTest, frontFunc, frontZPass | frontZFail,
+    //  frontFail, backFunc, backZPass, backZFail, backFail): the last six are on the stack
+    uint32 a[13];
+    for (int i = 0; i < 7; i++) a[i] = arg(c, 1 + i);
+    for (int i = 7; i < 13; i++) a[i] = sfg_stack_arg(c, i - 7);
+    using SF = LATTE_DB_DEPTH_CONTROL::E_STENCILFUNC;
+    using SA = LATTE_DB_DEPTH_CONTROL::E_STENCILACTION;
+    LATTE_DB_DEPTH_CONTROL r;
+    r.set_Z_ENABLE(a[0] != 0).set_Z_WRITE_ENABLE(a[1] != 0).set_Z_FUNC((LATTE_DB_DEPTH_CONTROL::E_ZFUNC)a[2]);
+    r.set_STENCIL_ENABLE(a[3] != 0).set_BACK_STENCIL_ENABLE(a[4] != 0);
+    r.set_STENCIL_FUNC_F((SF)a[5]).set_STENCIL_ZPASS_F((SA)a[6]).set_STENCIL_ZFAIL_F((SA)a[7]).set_STENCIL_FAIL_F((SA)a[8]);
+    r.set_STENCIL_FUNC_B((SF)a[9]).set_STENCIL_ZPASS_B((SA)a[10]).set_STENCIL_ZFAIL_B((SA)a[11]).set_STENCIL_FAIL_B((SA)a[12]);
+    st32(arg(c, 0), r.getRawValue());
+}
+HLE(gx2, GX2InitStencilMaskReg) {  // (reg, frontMask, frontWriteMask, frontRef, backMask, backWriteMask, backRef)
+    LATTE_DB_STENCILREFMASK f;
+    f.set_STENCILREF_F(arg(c, 3) & 0xFF).set_STENCILMASK_F(arg(c, 1) & 0xFF).set_STENCILWRITEMASK_F(arg(c, 2) & 0xFF);
+    LATTE_DB_STENCILREFMASK_BF b;
+    b.set_STENCILREF_B(arg(c, 6) & 0xFF).set_STENCILMASK_B(arg(c, 4) & 0xFF).set_STENCILWRITEMASK_B(arg(c, 5) & 0xFF);
+    st32(arg(c, 0), f.getRawValue());
+    st32(arg(c, 0) + 4, b.getRawValue());
+}
+HLE(gx2, GX2SetStencilMaskReg) {
+    set_reg(REGADDR::DB_STENCILREFMASK, ld32(arg(c, 0)));
+    set_reg(REGADDR::DB_STENCILREFMASK_BF, ld32(arg(c, 0) + 4));
+}
+HLE(gx2, GX2InitPolygonControlReg) {
+    // (reg, frontFace, cullFront, cullBack, polygonMode, frontMode, backMode, offsetFront | offsetBack, offsetPointsLines)
+    LATTE_PA_SU_SC_MODE_CNTL v;
+    v.set_FRONT_FACE((LATTE_PA_SU_SC_MODE_CNTL::E_FRONTFACE)arg(c, 1));
+    v.set_CULL_FRONT((arg(c, 2) & 1) != 0);
+    v.set_CULL_BACK((arg(c, 3) & 1) != 0);
+    v.set_POLYGON_MODE((LATTE_PA_SU_SC_MODE_CNTL::E_POLYGONMODE)arg(c, 4));
+    v.set_FRONT_POLY_MODE((LATTE_PA_SU_SC_MODE_CNTL::E_PTYPE)arg(c, 5));
+    v.set_BACK_POLY_MODE((LATTE_PA_SU_SC_MODE_CNTL::E_PTYPE)arg(c, 6));
+    v.set_OFFSET_FRONT_ENABLED((arg(c, 7) & 1) != 0);
+    v.set_OFFSET_BACK_ENABLED((sfg_stack_arg(c, 0) & 1) != 0);
+    v.set_OFFSET_PARA_ENABLED((sfg_stack_arg(c, 1) & 1) != 0);
+    st32(arg(c, 0), v.getRawValue());
+}
+HLE(gx2, GX2InitPolygonOffsetReg) {  // (reg, frontOffset, frontScale, backOffset, backScale, clamp): scales count 1/16 units
+    const uint32 r = arg(c, 0);
+    st32(r, gx2::fbits(fa(c, 1) * 16.0f));
+    st32(r + 4, gx2::fbits(fa(c, 0)));
+    st32(r + 8, gx2::fbits(fa(c, 3) * 16.0f));
+    st32(r + 12, gx2::fbits(fa(c, 2)));
+    st32(r + 16, gx2::fbits(fa(c, 4)));
+}
+HLE(gx2, GX2SetRasterizerClipControlEx) {  // (rasterizer, zClip, halfZ): halfZ = depth 0..1 clip space
+    LATTE_PA_CL_CLIP_CNTL r;
+    const bool raster = arg(c, 0) & 1, zclip = arg(c, 1) & 1;
+    r.set_ZCLIP_NEAR_DISABLE(!zclip).set_ZCLIP_FAR_DISABLE(!zclip);
+    r.set_DX_RASTERIZATION_KILL(!raster);
+    r.set_DX_CLIP_SPACE_DEF((arg(c, 2) & 1) != 0);
+    r.set_DX_LINEAR_ATTR_CLIP_ENA(true);
+    set_reg(REGADDR::PA_CL_CLIP_CNTL, r.getRawValue());
+}
 ''',
     'src/savestate.cpp': '''
 // ---- Captain Toad additions (CaptainToadRecomp tools/patch_runtime.py)
@@ -183,13 +506,17 @@ for relative, pairs in REPLACEMENTS.items():
 # folders outside portable mode name Captain Toad. Only string literals change: comments keep naming
 # the reference code they describe, and the vendored third-party code is left alone.
 BRANDING = [
-    ('The Legend of Zelda: The Wind Waker HD', 'Captain Toad: Treasure Tracker'),
-    ('Wind Waker HD', 'Captain Toad'),
+    ('The Legend of Zelda: The Wind Waker HD', 'Star Fox Guard'),
+    ('Wind Waker HD', 'Star Fox Guard'),
+    # a reference checkout branded by an earlier version of this script (the CaptainToadRecomp names)
+    ('Captain Toad: Treasure Tracker', 'Star Fox Guard'),
+    ('Captain Toad', 'Star Fox Guard'),
     ('captures/wwhd', 'captures/star-fox-guard'),
     ('./build/cmake/wwhd', 'star-fox-guard'),
-    ('Application Support/wwhd', 'Application Support/Captain Toad'),
-    ('Application Support/WWHD', 'Application Support/Captain Toad'),
-    ('Library/Caches/wwhd', 'Library/Caches/org.ctrecomp.captaintoad'),
+    ('Application Support/wwhd', 'Application Support/Star Fox Guard'),
+    ('Application Support/WWHD', 'Application Support/Star Fox Guard'),
+    ('Library/Caches/wwhd', 'Library/Caches/org.sfgrecomp.starfoxguard'),
+    ('Library/Caches/org.ctrecomp.captaintoad', 'Library/Caches/org.sfgrecomp.starfoxguard'),
     ('/.config/wwhd', '/.config/star-fox-guard'),
 ]
 literal = re.compile(r'"(?:[^"\\\n]|\\.)*"')
@@ -197,8 +524,8 @@ def rebrand(match):
     text = match.group(0)
     if text == '"/wwhd"':  # $XDG_CONFIG_HOME/wwhd (platform/host.h)
         return '"/star-fox-guard"'
-    if text == '"/WWHD"':  # %APPDATA%/WWHD (platform/host.h)
-        return '"/Captain Toad"'
+    if text in ('"/WWHD"', '"/Captain Toad"'):  # %APPDATA%/WWHD (platform/host.h); its own folder, not Captain Toad's
+        return '"/Star Fox Guard"'
     for old, new in BRANDING:
         text = text.replace(old, new)
     return text
