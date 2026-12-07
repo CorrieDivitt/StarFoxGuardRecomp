@@ -459,9 +459,13 @@ HLE(coreinit, OSInitEventEx) {
 // plainly as the calls allow: not connected, friends service not online, log-in refused. nn::Result:
 // 0 = success, top bit set = failure.
 namespace { constexpr uint32_t kResultFailure = 0xA0A00500u; }
-HLE(nn_ac, ConnectAsync__Q2_2nn2acFv) { ret(c, kResultFailure); }
+// 2026-12-07: the game's connect thread (024018D0, state word 100F9A38) retries ConnectAsync for ever when the call
+// itself fails, and its busy flag 100F9A44 then never clears: the title's start-up sequence (021E513C step 4) waits on
+// it behind NOW LOADING. A console with no network accepts the call and reports the failure through GetStatus
+// (-1 = failed) and GetLastErrorCode (reference stub: 1100); the game then carries on offline.
+HLE(nn_ac, ConnectAsync__Q2_2nn2acFv) { ret(c, 0); }
 HLE(nn_ac, IsApplicationConnected__Q2_2nn2acFPb) { if (arg(c, 0)) st8(arg(c, 0), 0); ret(c, 0); }
-HLE(nn_ac, GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status) { if (arg(c, 0)) st32(arg(c, 0), 0); ret(c, 0); }
+HLE(nn_ac, GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status) { if (arg(c, 0)) st32(arg(c, 0), 0xFFFFFFFFu); ret(c, 0); }
 HLE(nn_ac, GetCloseStatus__Q2_2nn2acFPQ3_2nn2ac6Status) { if (arg(c, 0)) st32(arg(c, 0), 0); ret(c, 0); }
 HLE(nn_ac, GetAssignedAddress__Q2_2nn2acFPUl) { if (arg(c, 0)) st32(arg(c, 0), 0); ret(c, kResultFailure); }
 HLE(nn_ac, GetAssignedSubnet__Q2_2nn2acFPUl) { if (arg(c, 0)) st32(arg(c, 0), 0); ret(c, kResultFailure); }
@@ -487,6 +491,35 @@ HLE(nn_act, GetMiiName__Q2_2nn3actFPw) {  // UTF-16 big-endian, at most 10 chara
 // nn::boss::TaskResult wraps an nn::Result (the first word).
 HLE(nn_boss, __ct__Q3_2nn4boss10TaskResultFQ2_2nn6Result) { st32(arg(c, 0), arg(c, 1)); ret(c, arg(c, 0)); }
 HLE(nn_boss, IsFailure__Q3_2nn4boss10TaskResultCFv) { ret(c, (ld32(arg(c, 0)) >> 31) & 1); }
+// 2026-12-07: the rest of nn_boss (SpotPass), reached by the title's start-up sequence (021C0D8C from 021E513C step 5).
+// Offline answers: objects construct, every set-up, run and read fails, nothing is stored. Results come back in r3.
+HLE(nn_boss, __ct__Q3_2nn4boss15NbdlTaskSettingFv) { ret(c, arg(c, 0)); }
+HLE(nn_boss, __ct__Q3_2nn4boss5TitleFv) { ret(c, arg(c, 0)); }
+HLE(nn_boss, __ct__Q3_2nn4boss6NsDataFv) { ret(c, arg(c, 0)); }
+HLE(nn_boss, __ct__Q3_2nn4boss7StorageFv) { ret(c, arg(c, 0)); }
+HLE(nn_boss, __ct__Q3_2nn4boss8DataNameFv) { ret(c, arg(c, 0)); }
+HLE(nn_boss, __dt__Q3_2nn4boss5TitleFv) { ret(c, arg(c, 0)); }
+HLE(nn_boss, __dt__Q3_2nn4boss6NsDataFv) { ret(c, arg(c, 0)); }
+HLE(nn_boss, __dt__Q3_2nn4boss7StorageFv) { ret(c, arg(c, 0)); }
+HLE(nn_boss, Initialize__Q3_2nn4boss15NbdlTaskSettingFPCcLT1) { ret(c, kResultFailure); }
+HLE(nn_boss, Initialize__Q3_2nn4boss4TaskFPCc) { ret(c, kResultFailure); }
+HLE(nn_boss, Initialize__Q3_2nn4boss6NsDataFRCQ3_2nn4boss7StoragePCc) { ret(c, kResultFailure); }
+HLE(nn_boss, Initialize__Q3_2nn4boss7StorageFPCcQ3_2nn4boss11StorageKind) { ret(c, kResultFailure); }
+HLE(nn_boss, Run__Q3_2nn4boss4TaskFb) { ret(c, kResultFailure); }
+HLE(nn_boss, Unregister__Q3_2nn4boss4TaskFv) { ret(c, kResultFailure); }
+HLE(nn_boss, StopScheduling__Q3_2nn4boss4TaskFv) { ret(c, 0); }
+HLE(nn_boss, GetTurnState__Q3_2nn4boss4TaskCFPUi) { if (arg(c, 1)) st32(arg(c, 1), 0); ret(c, 17); }  // 17: the game's "ended with an error" case (021C0750)
+HLE(nn_boss, GetResult__Q3_2nn4boss4TaskCFPUi) { if (arg(c, 1)) st32(arg(c, 1), 0); ret(c, kResultFailure); }
+HLE(nn_boss, ErrorCode__Q3_2nn4boss10TaskResultCFv) { ret(c, 0); }
+HLE(nn_boss, GetDataList__Q3_2nn4boss7StorageCFPQ3_2nn4boss8DataNameUiPUiT2) { if (arg(c, 3)) st32(arg(c, 3), 0); ret(c, kResultFailure); }
+HLE(nn_boss, Exist__Q3_2nn4boss6NsDataCFv) { ret(c, 0); }
+HLE(nn_boss, GetReadFlag__Q3_2nn4boss6NsDataCFv) { ret(c, 0); }
+HLE(nn_boss, GetSize__Q3_2nn4boss6NsDataCFv) { c->r[4] = 0; ret(c, 0); }  // 64-bit size in r3:r4
+HLE(nn_boss, Read__Q3_2nn4boss6NsDataFPLPvUi) { if (arg(c, 1)) { st32(arg(c, 1), 0); st32(arg(c, 1) + 4, 0); } ret(c, kResultFailure); }
+HLE(nn_boss, SetReadFlag__Q3_2nn4boss6NsDataFb) { ret(c, kResultFailure); }
+HLE(nn_boss, Finalize__Q3_2nn4boss6NsDataFv) { ret(c, 0); }
+HLE(nn_boss, SetNewArrivalFlagOff__Q3_2nn4boss5TitleFv) { ret(c, 0); }
+HLE(nn_boss, Set__Q3_2nn4boss17PlayReportSettingFPCcUi) { ret(c, 1); }
 // Another title's shared data (system fonts and the like are found elsewhere): not available.
 HLE(nn_save, SAVEGetSharedDataTitlePath) { ret(c, uint32_t(-6)); }  // FS_STATUS_NOT_FOUND
 // (system application id): no system applications (e-Manual, Mii Maker...) are installed.

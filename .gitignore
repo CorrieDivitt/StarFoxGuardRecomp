@@ -26,3 +26,4 @@ __pycache__/
 *.bnk
 *.usm
 /captures/
+/frame_*.png

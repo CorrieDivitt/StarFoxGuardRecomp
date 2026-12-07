@@ -409,3 +409,19 @@ REPLACEMENTS.setdefault('src/gfx/vulkan/draw.cpp', []).extend([
      '    }\n'
      '  }\n'),
 ])
+
+# Star Fox Guard (2026-12-07): nn::boss::Initialize must succeed. The game (021C0B1C) only starts its SpotPass
+# worker thread (021C0AA8) after a successful Initialize; the title's start-up sequence (021E513C step 5) creates a
+# task for that thread anyway and step 6 waits for it for ever. The service is local on a console and works
+# offline; the tasks themselves still fail (sfg_hle.cpp and the stubs below).
+REPLACEMENTS.setdefault('src/hle/system_stubs.cpp', []).extend([
+    ('HLE(nn_boss, Initialize__Q2_2nn4bossFv) { ret(c, kResultFail); }\n'
+     'HLE(nn_boss, IsInitialized__Q2_2nn4bossFv) { ret(c, 0); }\n',
+     '#ifdef CT_FOREIGN_GUEST\n'
+     'HLE(nn_boss, Initialize__Q2_2nn4bossFv) { ret(c, kResultOk); }\n'
+     'HLE(nn_boss, IsInitialized__Q2_2nn4bossFv) { ret(c, 1); }\n'
+     '#else\n'
+     'HLE(nn_boss, Initialize__Q2_2nn4bossFv) { ret(c, kResultFail); }\n'
+     'HLE(nn_boss, IsInitialized__Q2_2nn4bossFv) { ret(c, 0); }\n'
+     '#endif\n'),
+])
