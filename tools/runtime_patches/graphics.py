@@ -715,3 +715,88 @@ REPLACEMENTS['src/gfx/vulkan/shaders.cpp'] = [
      '        }\n'
      '    }\n'),
 ]
+
+# Star Fox Guard VR (runtime/sfg_xr_host.cpp, SFG_VR=1): the renderer's Vulkan instance and device are created
+# through the VR runtime (XR_KHR_vulkan_enable2) on the GPU the headset uses, then the VR session opens.
+# The TV and GamePad pictures go to the headset as two flat panels. Weak calls: builds without that file,
+# or with VR off, create everything as before. Ported from CaptainToadRecomp (tools/runtime_patches/graphics.py).
+_sfg_xr_decls = (
+    '// Star Fox Guard VR host (StarFoxGuardRecomp runtime/sfg_xr_host.cpp); weak: absent unless built\n'
+    '__attribute__((weak)) bool sfg_xr_create_vk_instance(const VkInstanceCreateInfo*, PFN_vkGetInstanceProcAddr, VkInstance*, VkResult*);\n'
+    '__attribute__((weak)) VkPhysicalDevice sfg_xr_vk_physical_device(VkInstance);\n'
+    '__attribute__((weak)) bool sfg_xr_create_vk_device(VkPhysicalDevice, const VkDeviceCreateInfo*, PFN_vkGetInstanceProcAddr, VkDevice*, VkResult*);\n'
+    '__attribute__((weak)) void sfg_xr_vk_ready(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_t);\n')
+_sfg_xr_backend = [
+    ('#include "pipeline_worker.h"\n', '#include "pipeline_worker.h"\n' + _sfg_xr_decls),
+    ('  VkResult instanceResult = vkCreateInstance(&ci, nullptr, &R.instance);\n',
+     '  VkResult instanceResult = VK_SUCCESS;  // Star Fox Guard VR: through the VR runtime when it is on\n'
+     '  if (!(::sfg_xr_create_vk_instance && ::sfg_xr_create_vk_instance(&ci, vkGetInstanceProcAddr, &R.instance, &instanceResult)))\n'
+     '    instanceResult = vkCreateInstance(&ci, nullptr, &R.instance);\n'),
+    ('  const auto choice = choose_device(device_inventory, device_setting(), deviceEnv ? deviceEnv : "");\n',
+     '  auto choice = choose_device(device_inventory, device_setting(), deviceEnv ? deviceEnv : "");\n'
+     '  if (::sfg_xr_vk_physical_device && !deviceEnv) {  // Star Fox Guard VR: the headset\'s GPU\n'
+     '    const VkPhysicalDevice headset = ::sfg_xr_vk_physical_device(R.instance);\n'
+     '    for (size_t k = 0; headset && k < devices.size(); ++k)\n'
+     '      if (devices[k] == headset && device_inventory[k].usable()) { choice.index = int(k); choice.reason = "the VR headset\'s GPU"; choice.fallback.clear(); }\n'
+     '  }\n'),
+    ('  vk_check(vkCreateDevice(R.physicalDevice, &di, nullptr, &R.device),\n'
+     '           "create Vulkan device");\n',
+     '  {  // Star Fox Guard VR: through the VR runtime when it is on\n'
+     '    VkResult deviceResult = VK_SUCCESS;\n'
+     '    if (!(::sfg_xr_create_vk_device && ::sfg_xr_create_vk_device(R.physicalDevice, &di, vkGetInstanceProcAddr, &R.device, &deviceResult)))\n'
+     '      deviceResult = vkCreateDevice(R.physicalDevice, &di, nullptr, &R.device);\n'
+     '    vk_check(deviceResult, "create Vulkan device");\n'
+     '  }\n'),
+    ('  vkGetDeviceQueue(R.device, R.queueFamily, 0, &R.queue);\n',
+     '  vkGetDeviceQueue(R.device, R.queueFamily, 0, &R.queue);\n'
+     '  if (::sfg_xr_vk_ready) ::sfg_xr_vk_ready(R.instance, R.physicalDevice, R.device, R.queueFamily, 0);  // Star Fox Guard VR\n'),
+    # Star Fox Guard VR: the VR runtime uses the renderer's queue in its frame calls (sfg_xr_host.cpp holds
+    # graphics_queue_mutex() there), so every use of that queue takes the same lock (Captain Toad's first
+    # headset test lost the device without it).
+    ('return vkQueueSubmit(R.queue,1,&si,slot.fence);}',
+     'std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());return vkQueueSubmit(R.queue,1,&si,slot.fence);}'),
+    ('  return vkDeviceWaitIdle(R.device);\n',
+     '  std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());\n  return vkDeviceWaitIdle(R.device);\n'),
+    ('  vk_check(vkQueueWaitIdle(R.queue), "primary resize graphics idle");\n',
+     '  { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());\n'
+     '    vk_check(vkQueueWaitIdle(R.queue), "primary resize graphics idle"); }\n'),
+    ('  vk_check(vkQueueWaitIdle(R.queue), "primary surface recreation graphics idle");\n',
+     '  { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());\n'
+     '    vk_check(vkQueueWaitIdle(R.queue), "primary surface recreation graphics idle"); }\n'),
+    ('        vk_check(vkQueueWaitIdle(R.queue), "primary presentation semaphores idle");\n',
+     '        { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());\n'
+     '          vk_check(vkQueueWaitIdle(R.queue), "primary presentation semaphores idle"); }\n'),
+    ('[&] { return vkQueueWaitIdle(R.queue); }',
+     '[&] { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex()); return vkQueueWaitIdle(R.queue); }'),
+    # Star Fox Guard VR: closing the game ends the VR session first (the process ends with _Exit)
+    ('__attribute__((weak)) void sfg_xr_vk_ready(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_t);\n',
+     '__attribute__((weak)) void sfg_xr_vk_ready(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_t);\n'
+     '__attribute__((weak)) void sfg_xr_shutdown();\n'),
+    ('  screenshot::finish();  // the screenshots taken are written first\n',
+     '  screenshot::finish();  // the screenshots taken are written first\n'
+     '  if (::sfg_xr_shutdown) ::sfg_xr_shutdown();  // Star Fox Guard VR: end the VR session\n'),
+    # Star Fox Guard VR: the TV and GamePad pictures go to the headset from the TV present (render thread)
+    ('__attribute__((weak)) void sfg_xr_shutdown();\n',
+     '__attribute__((weak)) void sfg_xr_shutdown();\n'
+     '__attribute__((weak)) void sfg_xr_record();\n'
+     '__attribute__((weak)) void sfg_xr_submitted();\n'),
+    ('  record_present_capture(s,index);\n',
+     '  record_present_capture(s,index);\n'
+     '  if (&s == &R.tv && ::sfg_xr_record) ::sfg_xr_record();  // Star Fox Guard VR: the panels\' pictures\n'),
+    ('  finish_present_capture(s);\n',
+     '  finish_present_capture(s);\n'
+     '  if (&s == &R.tv && ::sfg_xr_submitted) ::sfg_xr_submitted();  // Star Fox Guard VR\n'),
+]
+
+# A later change to text that an earlier change of this block introduced (the weak declarations grow in
+# three steps) is folded into that earlier change, so that tools/patch_runtime.py, which skips a change whose
+# result is already in the file, stays idempotent (same idea as core.py's _fold).
+_sfg_xr_folded = []
+for _old, _new in _sfg_xr_backend:
+    for _i, (_first_old, _first_new) in enumerate(_sfg_xr_folded):
+        if _old in _first_new:
+            _sfg_xr_folded[_i] = (_first_old, _first_new.replace(_old, _new))
+            break
+    else:
+        _sfg_xr_folded.append((_old, _new))
+REPLACEMENTS['src/gfx/vulkan/backend.cpp'] += _sfg_xr_folded

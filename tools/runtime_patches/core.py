@@ -71,6 +71,25 @@ REPLACEMENTS['../CMakeLists.txt'] = [
      '# Captain Toad runtime services the reference runtime lacks (CaptainToadRecomp tools/patch_runtime.py)\n'
      'set(CT_EXTRA_SOURCES "" CACHE STRING "Captain Toad runtime sources added to the game executable")\n'
      'target_sources(wwhd PRIVATE ${CT_EXTRA_SOURCES})\n'),
+    # Star Fox Guard VR (runtime/sfg_xr_host.cpp): the OpenXR loader, linked statically on Windows, built from the
+    # same pinned OpenXR-SDK release the reference fetches for its Quest host (cmake/OpenXR.cmake). Same block as
+    # CaptainToadRecomp (tools/runtime_patches/core.py); CT_OPENXR=1 compiles the host in.
+    ('target_sources(wwhd PRIVATE ${CT_EXTRA_SOURCES})\n',
+     'target_sources(wwhd PRIVATE ${CT_EXTRA_SOURCES})\n'
+     'if(WIN32 AND NOT ANDROID)\n'
+     '  include(FetchContent)\n'
+     '  set(BUILD_TESTS OFF CACHE BOOL "" FORCE)\n'
+     '  set(BUILD_API_LAYERS OFF CACHE BOOL "" FORCE)\n'
+     '  set(BUILD_CONFORMANCE_TESTS OFF CACHE BOOL "" FORCE)\n'
+     '  set(BUILD_SDK_TESTS OFF CACHE BOOL "" FORCE)\n'
+     '  set(DYNAMIC_LOADER OFF CACHE BOOL "" FORCE)\n'
+     '  FetchContent_Declare(sfg_openxr_sdk\n'
+     '    URL https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.63.tar.gz\n'
+     '    URL_HASH SHA256=5b8dac0608f49498fe8e95f562fe6bcf0bc781e561f137348a8c251d06a88b6f)\n'
+     '  FetchContent_MakeAvailable(sfg_openxr_sdk)\n'
+     '  target_link_libraries(wwhd PRIVATE openxr_loader)\n'
+     '  target_compile_definitions(wwhd PRIVATE CT_OPENXR=1)\n'
+     'endif()\n'),
 ]
 # Dynamic resolution starts on (down to 0.75 of the internal resolution), so a scene the GPU can't
 # draw in time costs resolution instead of frame rate. The saved setting and WWHD_DYNRES_MIN still win.
@@ -424,4 +443,22 @@ REPLACEMENTS.setdefault('src/hle/system_stubs.cpp', []).extend([
      'HLE(nn_boss, Initialize__Q2_2nn4bossFv) { ret(c, kResultFail); }\n'
      'HLE(nn_boss, IsInitialized__Q2_2nn4bossFv) { ret(c, 0); }\n'
      '#endif\n'),
+])
+
+# Star Fox Guard VR controls (runtime/sfg_xr_host.cpp, sfg_xr_pad): the VR controllers' buttons, sticks and the
+# GamePad-panel touch join the GamePad state of every VPADRead (repeat reads included: sticks and touch are
+# taken from `p` on them). After the leftover mods, the Pro Controller zeroing and the gyro-stick check, before
+# the buttons become the guest's hold/trig/release. Weak: absent unless the VR host is built; a no-op with VR off.
+REPLACEMENTS['src/hle/system_stubs.cpp'].extend([
+    ('namespace interp { bool repeat_input(); bool fresh_sticks(); void trace_read(const char*); uint64_t logic_steps(); }\n',
+     'namespace interp { bool repeat_input(); bool fresh_sticks(); void trace_read(const char*); uint64_t logic_steps(); }\n'
+     '// Star Fox Guard VR controllers (StarFoxGuardRecomp runtime/sfg_xr_host.cpp); weak: absent unless built\n'
+     '__attribute__((weak)) void sfg_xr_pad(input::PadState*);\n'),
+    ('        motion::right_stick(p.rx, p.ry);  // the game ignores the gyro while it is pushed (gyro diagnostics)\n'
+     '    }\n'
+     '    uint32_t hold = p.buttons;\n',
+     '        motion::right_stick(p.rx, p.ry);  // the game ignores the gyro while it is pushed (gyro diagnostics)\n'
+     '    }\n'
+     '    if (::sfg_xr_pad) ::sfg_xr_pad(&p);  // Star Fox Guard VR: controllers and the GamePad-panel touch, every read\n'
+     '    uint32_t hold = p.buttons;\n'),
 ])
