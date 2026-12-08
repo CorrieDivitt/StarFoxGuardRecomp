@@ -715,6 +715,52 @@ REPLACEMENTS['src/gfx/vulkan/shaders.cpp'] = [
      '        }\n'
      '    }\n'),
 ]
+# Star Fox Guard head-coupled parallax (2026-12-08; see core.py's stereo_projection.h entry): a remapped projection matrix keeps
+# each 16-byte row in its own slot, so the y row (the next source row, indexOffset + 16) is looked up in the same entry list and
+# its p6, p7 written after all rows were copied (the later copy of that slot would overwrite them); EyeRows remembers the slot.
+REPLACEMENTS['src/gfx/vulkan/shaders.cpp'].extend([
+    ('    auto projectionRow = [&](int offset, const void* bytes, size_t available) {\n'
+     '        if (!shader.vertex || eyeOffset == 0 || available < 64) return;\n'
+     '        float p[16]; memcpy(p,bytes,64);\n'
+     '        const float unshifted[4] = {p[0],p[1],p[2],p[3]};\n'
+     '        if (stereo::project_eye(p,eyeOffset,convergence)) {\n'
+     '            copy(offset,p,16);\n'
+     '            if (eyeRows && offset >= 0 && size_t(offset) + 16 <= data.size()) eyeRows->add(size_t(offset),unshifted);\n'
+     '        }\n'
+     '    };\n',
+     '    struct PendingY { int offset; float v[2]; };  // StarFoxGuardRecomp: parallax y-row writes, after all copies\n'
+     '    std::vector<PendingY> pendingY;\n'
+     '    auto nextRowOf = [&](const auto& list, uint32_t indexOffset) -> int {  // the slot of the source row at indexOffset + 16\n'
+     '        for (const auto& e : list)\n'
+     '            if (int64_t(e.indexOffset) == int64_t(indexOffset) + 16) return offsets.offset_remapped + int(e.mappedIndexOffset);\n'
+     '        return -1;\n'
+     '    };\n'
+     '    auto projectionRow = [&](int offset, const void* bytes, size_t available, auto&& yRowSlot) {\n'
+     '        if (!shader.vertex || eyeOffset == 0 || available < 64) return;\n'
+     '        float p[16]; memcpy(p,bytes,64);\n'
+     '        const float unshifted[6] = {p[0],p[1],p[2],p[3],p[4],p[5]};\n'
+     '        if (stereo::project_eye(p,eyeOffset,convergence)) {\n'
+     '            copy(offset,p,16);\n'
+     '            int yOffset = yRowSlot();\n'
+     '            if (yOffset < 0 || size_t(yOffset) + 16 > data.size()) yOffset = -1;\n'
+     '            else pendingY.push_back({yOffset + 8, {p[6], p[7]}});\n'
+     '            if (eyeRows && offset >= 0 && size_t(offset) + 16 <= data.size()) eyeRows->add(size_t(offset),unshifted,yOffset);\n'
+     '        }\n'
+     '    };\n'),
+    ('                projectionRow(offsets.offset_remapped+entry.mappedIndexOffset,\n'
+     '                    regs+aluBase+entry.indexOffset/4,4096-entry.indexOffset);\n',
+     '                projectionRow(offsets.offset_remapped+entry.mappedIndexOffset,\n'
+     '                    regs+aluBase+entry.indexOffset/4,4096-entry.indexOffset,\n'
+     '                    [&]{ return nextRowOf(shader.dec->list_remappedUniformEntries_register, uint32_t(entry.indexOffset)); });\n'),
+    ('                    projectionRow(offsets.offset_remapped+entry.mappedIndexOffset,\n'
+     '                        src,blockSize-entry.indexOffset);\n',
+     '                    projectionRow(offsets.offset_remapped+entry.mappedIndexOffset,\n'
+     '                        src,blockSize-entry.indexOffset,\n'
+     '                        [&]{ return nextRowOf(group.entries, uint32_t(entry.indexOffset)); });\n'),
+    ('    put(offsets.offset_alphaTestRef, bitsf(regs[Latte::REGADDR::SX_ALPHA_REF]));\n',
+     '    for (const auto& y : pendingY) copy(y.offset, y.v, sizeof y.v);  // StarFoxGuardRecomp: parallax y rows\n'
+     '    put(offsets.offset_alphaTestRef, bitsf(regs[Latte::REGADDR::SX_ALPHA_REF]));\n'),
+])
 
 # Star Fox Guard VR (runtime/sfg_xr_host.cpp, SFG_VR=1): the renderer's Vulkan instance and device are created
 # through the VR runtime (XR_KHR_vulkan_enable2) on the GPU the headset uses, then the VR session opens.
@@ -800,3 +846,85 @@ for _old, _new in _sfg_xr_backend:
     else:
         _sfg_xr_folded.append((_old, _new))
 REPLACEMENTS['src/gfx/vulkan/backend.cpp'] += _sfg_xr_folded
+
+# Star Fox Guard diagnostic (2026-12-08, H5.2: are the 12 security-camera feeds one reused render target, 12 targets
+# or an atlas; every frame or round-robin): SFG_SURFACE_LOG=<frame> (1 = frame 1800; unset or 0 = off, no cost).
+# Every surface creation is logged ([sfg-surf] create). For 3 presented frames from <frame> (R.frame): each colour
+# render-target bind with its viewport/scissor and draw count, each GX2CopySurface, and each GPU-written surface a
+# draw samples (draw.cpp hooks are in core.py). Helpers sit before the sfg_r8 block; the creation log before the
+# once-per-kind [sfg-surface] block; the copy log after the copy source is resolved.
+REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'] += [
+    ('namespace sfg_r8 {  // StarFoxGuardRecomp diagnostic\n',
+     '// StarFoxGuardRecomp diagnostic: SFG_SURFACE_LOG (see tools/runtime_patches/graphics.py)\n'
+     'int sfg_surf_start = [] {\n'
+     '    const char* e = std::getenv("SFG_SURFACE_LOG");\n'
+     '    if (!e || !*e || (e[0] == \'0\' && !e[1])) return -1;\n'
+     '    const long v = std::strtol(e, nullptr, 10);\n'
+     '    return v <= 1 ? 1800 : int(v);\n'
+     '}();\n'
+     'namespace sfg_surf {\n'
+     'struct Key {\n'
+     '    uint32_t color[8]; uint32_t depth; float vp[4]; uint32_t tl, br;\n'
+     '    bool operator==(const Key& o) const { return !std::memcmp(this, &o, sizeof *this); }\n'
+     '};\n'
+     'static std::mutex m;\n'
+     'static Key cur{};\n'
+     'static std::atomic<bool> have{false};\n'
+     'static uint64_t curFrame = ~0ull, headerFrame = ~0ull;\n'
+     'static uint32_t bindNo = 0, draws = 0;\n'
+     'static std::set<uint32_t> sampled;\n'
+     'static void flush() {  // m held\n'
+     '    if (have.exchange(false)) LOG("[sfg-surf] f=%llu bind %u: %u draw(s)", (unsigned long long)curFrame, bindNo, draws);\n'
+     '}\n'
+     '}\n'
+     'bool sfg_surf_window() {  // the 3 frames of the log; the first call after them closes the last bind\n'
+     '    if (sfg_surf_start < 0) return false;\n'
+     '    const uint64_t f = R.frame, s = uint64_t(sfg_surf_start);\n'
+     '    if (f >= s && f < s + 3) return true;\n'
+     '    if (f >= s + 3 && sfg_surf::have.load()) { std::lock_guard<std::mutex> lk(sfg_surf::m); sfg_surf::flush(); }\n'
+     '    return false;\n'
+     '}\n'
+     '// one draw: consecutive draws with the same targets, viewport and scissor are one bind; depth-only draws are skipped\n'
+     'void sfg_surf_draw(const Surface* const* colors, const Surface* depth, const float* vp, uint32_t tl, uint32_t br) {\n'
+     '    sfg_surf::Key k{};\n'
+     '    bool any = false;\n'
+     '    for (int i = 0; i < 8; ++i) { k.color[i] = colors[i] ? colors[i]->addr : 0; any = any || colors[i]; }\n'
+     '    if (!any) return;\n'
+     '    k.depth = depth ? depth->addr : 0;\n'
+     '    std::memcpy(k.vp, vp, sizeof k.vp);\n'
+     '    k.tl = tl; k.br = br;\n'
+     '    std::lock_guard<std::mutex> lk(sfg_surf::m);\n'
+     '    const uint64_t f = R.frame;\n'
+     '    if (sfg_surf::have.load() && sfg_surf::curFrame == f && sfg_surf::cur == k) { ++sfg_surf::draws; return; }\n'
+     '    sfg_surf::flush();\n'
+     '    if (sfg_surf::headerFrame != f) { sfg_surf::headerFrame = f; sfg_surf::bindNo = 0; LOG("[sfg-surf] ==== frame %llu ====", (unsigned long long)f); }\n'
+     '    sfg_surf::cur = k; sfg_surf::curFrame = f; sfg_surf::draws = 1; ++sfg_surf::bindNo; sfg_surf::sampled.clear();\n'
+     '    sfg_surf::have = true;\n'
+     '    char list[320]; int n = 0;\n'
+     '    for (int i = 0; i < 8 && n < 260; ++i)\n'
+     '        if (colors[i]) n += std::snprintf(list + n, sizeof list - n, " c%d %08X %ux%u fmt %03X;", i, colors[i]->addr, colors[i]->width, colors[i]->height, colors[i]->format);\n'
+     '    list[n] = 0;\n'
+     '    LOG("[sfg-surf] f=%llu bind %u:%s depth %08X viewport %.0f,%.0f %.0fx%.0f scissor %u,%u-%u,%u", (unsigned long long)f, sfg_surf::bindNo, list, k.depth,\n'
+     '        vp[0], vp[1], vp[2], vp[3], tl & 0x7fff, (tl >> 16) & 0x7fff, br & 0x7fff, (br >> 16) & 0x7fff);\n'
+     '}\n'
+     '// a texture a draw samples that the GPU has written (a render target, copy destination...), once per bind\n'
+     'void sfg_surf_sampled(const Surface* s) {\n'
+     '    if (!sfg_surf_window()) return;\n'
+     '    std::lock_guard<std::mutex> lk(sfg_surf::m);\n'
+     '    if (!sfg_surf::have.load()) return;\n'
+     '    if (sfg_surf::sampled.insert(s->addr).second)\n'
+     '        LOG("[sfg-surf] f=%llu bind %u: samples gpu-written %08X %ux%u fmt %03X", (unsigned long long)R.frame, sfg_surf::bindNo, s->addr, s->width, s->height, s->format);\n'
+     '}\n'
+     'namespace sfg_r8 {  // StarFoxGuardRecomp diagnostic\n'),
+    ('    {  // StarFoxGuardRecomp: [sfg-surface] one line per distinct kind\n',
+     '    if(sfg_surf_start>=0)  // StarFoxGuardRecomp diagnostic: SFG_SURFACE_LOG logs every creation\n'
+     '        LOG("[sfg-surf] f=%llu create %s%s at %08X %ux%u x%u mips %u dim %u format %03X tile %u pitch %u swizzle %X",(unsigned long long)R.frame,\n'
+     '            forRendering?"render target":"texture",d.isDepth?" (depth)":"",d.addr,d.width,d.height,d.slices,d.mips,d.dim,d.format,d.tileMode,d.pitch,d.swizzle);\n'
+     '    {  // StarFoxGuardRecomp: [sfg-surface] one line per distinct kind\n'),
+    ('    if(gpuSrc&&gpuLevel==0)gpuSrc=adopt_newer_alias(gpuSrc);\n',
+     '    if(gpuSrc&&gpuLevel==0)gpuSrc=adopt_newer_alias(gpuSrc);\n'
+     '    if(sfg_surf_start>=0&&sfg_surf_window())  // StarFoxGuardRecomp diagnostic: SFG_SURFACE_LOG\n'
+     '        LOG("[sfg-surf] f=%llu copy src %08X (mip %u slice %u %ux%u fmt %03X tile %u) -> dst %08X (mip %u slice %u %ux%u fmt %03X tile %u), %ux%u texels, %s",\n'
+     '            (unsigned long long)R.frame,sbase,srcMip,srcSlice,w,h,srcFormat,uint32_t(s->tileMode.value()),dbase,dstMip,dstSlice,dw,dh,\n'
+     '            uint32_t(d->format.value()),uint32_t(d->tileMode.value()),cw,ch,gpuSrc?"from a GPU image":"from guest memory (CPU path)");\n'),
+]

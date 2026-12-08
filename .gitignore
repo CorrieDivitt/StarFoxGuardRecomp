@@ -27,3 +27,8 @@ __pycache__/
 *.usm
 /captures/
 /frame_*.png
+
+# VR level 2 (session 5): converted game assets and per-user layout stay local
+/assets/
+/tools/assets/cpk_toc.json
+/vr_layout.txt

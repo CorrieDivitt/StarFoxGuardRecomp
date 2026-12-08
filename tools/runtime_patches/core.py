@@ -398,6 +398,7 @@ REPLACEMENTS['src/hle/fs.cpp'] += [
 REPLACEMENTS.setdefault('src/gfx/vulkan/draw.cpp', []).extend([
     ('  auto *s = sampled_texture(r + texbase + unit * 7, sh->dec->textureUsesDepthCompare[unit], reach);\n',
      '  auto *s = sampled_texture(r + texbase + unit * 7, sh->dec->textureUsesDepthCompare[unit], reach);\n'
+     '  if (sfg_surf_start >= 0 && s && s->gpuWritten) sfg_surf_sampled(s);  // StarFoxGuardRecomp diagnostic: SFG_SURFACE_LOG (first: one entry per anchor)\n'
      '  if (!sh->vertex && s && s->width == 1280 && (s->format & 0x3F) == 0x01 && unit == 0) {  // StarFoxGuardRecomp diagnostic: the movie constant\n'
      '    static uint64_t n = 0;\n'
      '    if (n++ % 30 == 0 && n < 30 * 40) {\n'
@@ -461,4 +462,174 @@ REPLACEMENTS['src/hle/system_stubs.cpp'].extend([
      '    }\n'
      '    if (::sfg_xr_pad) ::sfg_xr_pad(&p);  // Star Fox Guard VR: controllers and the GamePad-panel touch, every read\n'
      '    uint32_t hold = p.buttons;\n'),
+])
+
+# Star Fox Guard stereo 3D level 1 (2026-12-08, runtime/sfg_xr_host.cpp): counters for the "[sfg stereo]" log line.
+# How many vertex-uniform projection rows project_eye rewrote per eye (eye < 0 is the left eye: eye 0 of the
+# renderer; apply_eye_rows counts the rows of eye 1's replayed buffers), how many draws were recorded per eye
+# while a stereo mode is on, and how many of those had a camera shift (a 16:9 screen-shaped target, no layout).
+# It answers whether the stock stereo mode reaches the game's camera at all. Relaxed atomics: cheap.
+REPLACEMENTS['src/gfx/stereo_projection.h'] = [
+    ('#include <cmath>\n#include <cstring>\n#include <cstddef>\n',
+     '#include <atomic>\n#include <cmath>\n#include <cstring>\n#include <cstddef>\n#include <cstdint>\n#include <cstdlib>\n'),
+    ('inline bool project_eye(float* p, float eye, float convergence) {\n'
+     '    if (!camera_projection(p)) return false;\n',
+     '// StarFoxGuardRecomp diagnostic ([sfg stereo] log line, runtime/sfg_xr_host.cpp); index 0: left eye (eye < 0), 1: right\n'
+     'inline std::atomic<uint64_t> projectedRows[2]{};      // projection rows rewritten\n'
+     'inline std::atomic<uint64_t> eyeDraws[2]{};           // draws recorded while a stereo mode is on\n'
+     'inline std::atomic<uint64_t> eyeShiftedDraws[2]{};    // ... of which with a camera shift\n'
+     'inline void count_projected(float eye, uint64_t n = 1) { projectedRows[eye > 0 ? 1 : 0].fetch_add(n, std::memory_order_relaxed); }\n'
+     'inline bool project_eye(float* p, float eye, float convergence) {\n'
+     '    if (!camera_projection(p)) return false;\n'
+     '    count_projected(eye);\n'),
+    ('inline void apply_eye_rows(unsigned char* bytes, const EyeRows& rows, float eye, float convergence) {\n',
+     'inline void apply_eye_rows(unsigned char* bytes, const EyeRows& rows, float eye, float convergence) {\n'
+     '    if (rows.count) count_projected(eye, uint64_t(rows.count));  // StarFoxGuardRecomp diagnostic\n'),
+]
+# Star Fox Guard head-coupled parallax (2026-12-08, runtime/sfg_xr_host.cpp update_parallax, SFG_VR_PARALLAX): while
+# parallaxOn is set, the per-eye camera offsets (parallaxX/Y, game units, set once per XR frame) replace the stock fixed
+# +-depth*3.2 in project_eye and apply_eye_rows: x as before (p3 -= ex*p0, p2 -= ex*p0/conv), and the same shear for y on
+# the next row of the matrix (p7 -= ey*p5, p6 -= ey*p5/conv). EyeRows remembers p5 and where row 1 sits (yOffset) so the
+# replayed eye gets the same y shear. The eye index is the sign of `eye` as before (eye > 0: right eye of the renderer).
+REPLACEMENTS['src/gfx/stereo_projection.h'].extend([
+    ('    for (int i=0;i<16;++i) if (!std::isfinite(p[i])) return false;\n    return true;\n}\n',
+     '    for (int i=0;i<16;++i) if (!std::isfinite(p[i])) return false;\n    return true;\n}\n'
+     '// StarFoxGuardRecomp head-coupled parallax (runtime/sfg_xr_host.cpp, SFG_VR_PARALLAX): per render eye (0: left, eye < 0)\n'
+     '// the camera offset (x, y) in game units; used instead of the fixed offset while parallaxOn is set.\n'
+     'inline std::atomic<bool> parallaxOn{false};\n'
+     'inline std::atomic<float> parallaxX[2]{}, parallaxY[2]{};\n'
+     '// StarFoxGuardRecomp: set per draw (vulkan/draw.cpp): false -> the stock fixed offset for this draw (a small camera feed)\n'
+     'inline thread_local bool drawParallax = true;\n'
+     'inline float parallax_min_width() {  // SFG_VR_PARALLAX_MINW, pixels of viewport width; default 480\n'
+     '    static const float v = [] { const char* e = std::getenv("SFG_VR_PARALLAX_MINW"); return e && *e ? float(std::atof(e)) : 480.0f; }();\n'
+     '    return v;\n'
+     '}\n'
+     'inline std::atomic<uint64_t> parallaxDraws{0}, fixedDraws{0};  // left-eye draws with a camera shift: parallax / fixed offset\n'
+     'constexpr int kViewportSlots = 12;\n'
+     'inline std::atomic<uint32_t> viewportKey[kViewportSlots]{};     // width << 16 | height, 0: free\n'
+     'inline std::atomic<uint64_t> viewportCount[kViewportSlots]{};\n'
+     'inline void note_viewport(float w, float h) {\n'
+     '    const uint32_t key = (uint32_t(w + 0.5f) & 0xFFFF) << 16 | (uint32_t(h + 0.5f) & 0xFFFF);\n'
+     '    if (!key) return;\n'
+     '    for (int i = 0; i < kViewportSlots; ++i) {\n'
+     '        uint32_t k = viewportKey[i].load(std::memory_order_relaxed);\n'
+     '        if (k == 0 && viewportKey[i].compare_exchange_strong(k, key)) k = key;\n'
+     '        if (k == key) { viewportCount[i].fetch_add(1, std::memory_order_relaxed); return; }\n'
+     '    }\n'
+     '}\n'
+     'inline float feed_depth() {  // SFG_VR_FEED_DEPTH: multiplier on the fixed eye offset of the small feeds; default 0.5\n'
+     '    static const float v = [] { const char* e = std::getenv("SFG_VR_FEED_DEPTH"); return e && *e ? float(std::atof(e)) : 0.5f; }();\n'
+     '    return v;\n'
+     '}\n'
+     'inline float feed_conv() {  // SFG_VR_FEED_CONV: convergence (game units) for those draws; <= 0: the global one\n'
+     '    static const float v = [] { const char* e = std::getenv("SFG_VR_FEED_CONV"); return e && *e ? float(std::atof(e)) : 0.0f; }();\n'
+     '    return v;\n'
+     '}\n'
+     'inline void eye_offsets(float eye, float& ex, float& ey, float& convergence) {\n'
+     '    ex = eye; ey = 0;\n'
+     '    if (drawParallax && parallaxOn.load(std::memory_order_relaxed)) {\n'
+     '        const int i = eye > 0 ? 1 : 0;\n'
+     '        ex = parallaxX[i].load(std::memory_order_relaxed); ey = parallaxY[i].load(std::memory_order_relaxed);\n'
+     '    } else if (!drawParallax) {  // a small feed: lighter depth, own convergence (project_eye and the replay share this call)\n'
+     '        ex = eye*feed_depth();\n'
+     '        if (feed_conv() > 0) convergence = feed_conv();\n'
+     '    }\n'
+     '}\n'),
+    ('    count_projected(eye);\n'
+     '    const float projectedEye = eye*p[0];\n'
+     '    p[2] -= projectedEye/convergence;\n'
+     '    p[3] -= projectedEye;\n'
+     '    return true;\n',
+     '    count_projected(eye);\n'
+     '    float ex, ey;\n'
+     '    eye_offsets(eye,ex,ey,convergence);\n'
+     '    const float projectedEye = ex*p[0];\n'
+     '    p[2] -= projectedEye/convergence;\n'
+     '    p[3] -= projectedEye;\n'
+     '    if (ey != 0) {  // head-coupled parallax: the same shear on the y row (p4..p7)\n'
+     '        const float projectedY = ey*p[5];\n'
+     '        p[6] -= projectedY/convergence;\n'
+     '        p[7] -= projectedY;\n'
+     '    }\n'
+     '    return true;\n'),
+    ('    struct Row { unsigned offset; float p0, p2, p3; };\n',
+     '    struct Row { unsigned offset; float p0, p2, p3, p5; int yOffset; };  // yOffset: where the y row (p4..p7) sits, -1: unknown\n'),
+    ('    void add(size_t offset, const float* unshifted) {\n'
+     '        if (count < 16) rows[count++] = {unsigned(offset), unshifted[0], unshifted[2], unshifted[3]};\n',
+     '    void add(size_t offset, const float* unshifted, int yOffset = -1) {  // unshifted: p[0..5]\n'
+     '        if (count < 16) rows[count++] = {unsigned(offset), unshifted[0], unshifted[2], unshifted[3], unshifted[5], yOffset};\n'),
+    ('        const float projectedEye = eye*row.p0;\n'
+     '        const float shifted[2] = {row.p2 - projectedEye/convergence, row.p3 - projectedEye};\n'
+     '        std::memcpy(bytes+row.offset+8, shifted, sizeof shifted);\n',
+     '        float ex, ey;\n'
+     '        eye_offsets(eye,ex,ey,convergence);\n'
+     '        const float projectedEye = ex*row.p0;\n'
+     '        const float shifted[2] = {row.p2 - projectedEye/convergence, row.p3 - projectedEye};\n'
+     '        std::memcpy(bytes+row.offset+8, shifted, sizeof shifted);\n'
+     '        if (row.yOffset >= 0) {  // the y row: p6, p7 were 0 unshifted\n'
+     '            const float projectedY = ey*row.p5;\n'
+     '            const float shiftedY[2] = {-projectedY/convergence, -projectedY};\n'
+     '            std::memcpy(bytes+row.yOffset+8, shiftedY, sizeof shiftedY);\n'
+     '        }\n'),
+    ('        const float unshifted[4] = {p[0],p[1],p[2],p[3]};\n'
+     '        if (project_eye(p,eye,convergence)) {\n'
+     '            if (rows) rows->add(rowBase+at,unshifted);\n'
+     '            std::memcpy(bytes+at,p,16);\n',
+     '        const float unshifted[6] = {p[0],p[1],p[2],p[3],p[4],p[5]};\n'
+     '        if (project_eye(p,eye,convergence)) {\n'
+     '            if (rows) rows->add(rowBase+at,unshifted,int(rowBase+at+16));\n'
+     '            std::memcpy(bytes+at,p,32);  // the x row and the y row (parallax)\n'),
+])
+REPLACEMENTS.setdefault('src/gfx/vulkan/draw.cpp', []).extend([
+    ('      ? (stereoEye ? 1.0f : -1.0f)*stereo::frame.depth*stereo::eyeDistanceAtUnitDepth : 0.0f;\n',
+     '      ? (stereoEye ? 1.0f : -1.0f)*stereo::frame.depth*stereo::eyeDistanceAtUnitDepth : 0.0f;\n'
+     '  if (stereo::frame.mode != stereo::Off) {  // StarFoxGuardRecomp diagnostic: [sfg stereo] counters\n'
+     '    stereo::eyeDraws[stereoEye ? 1 : 0].fetch_add(1, std::memory_order_relaxed);\n'
+     '    if (cameraEye != 0.0f) stereo::eyeShiftedDraws[stereoEye ? 1 : 0].fetch_add(1, std::memory_order_relaxed);\n'
+     '  }\n'),
+])
+
+# Star Fox Guard parallax on the main view only (2026-12-08, B5): draw.cpp decides per draw from the viewport width
+# (PA_CL_VPORT_XSCALE*2, pixels): at least SFG_VR_PARALLAX_MINW (default 480: main view 640 passes, feeds 320 do not) -> head-coupled
+# parallax; narrower (the small security-camera feeds) -> the stock fixed offset, ey = 0. The choice is a thread_local flag
+# set in the draw before bind_stage/replay_stage (same thread, same draw call: eye 0's first pass and eye 1's replay agree),
+# read by eye_offsets. Counters for the "[sfg stereo]" line: parallaxDraws/fixedDraws (left-eye draws with a camera shift)
+# and the viewport sizes seen (note_viewport).
+REPLACEMENTS['src/gfx/vulkan/draw.cpp'].append(
+    ('    if (cameraEye != 0.0f) stereo::eyeShiftedDraws[stereoEye ? 1 : 0].fetch_add(1, std::memory_order_relaxed);\n'
+     '  }\n',
+     '    if (cameraEye != 0.0f) stereo::eyeShiftedDraws[stereoEye ? 1 : 0].fetch_add(1, std::memory_order_relaxed);\n'
+     '  }\n'
+     '  stereo::drawParallax = true;  // StarFoxGuardRecomp: parallax only on the main view (viewport wide enough), else the fixed offset\n'
+     '  if (cameraEye != 0.0f) {\n'
+     '    float vxs, vys; std::memcpy(&vxs, &r[REGADDR::PA_CL_VPORT_XSCALE], 4); std::memcpy(&vys, &r[REGADDR::PA_CL_VPORT_YSCALE], 4);\n'
+     '    const float vw = std::fabs(vxs) * 2, vh = std::fabs(vys) * 2;\n'
+     '    stereo::drawParallax = vw >= stereo::parallax_min_width();\n'
+     '    if (!stereoEye) {\n'
+     '      (stereo::drawParallax ? stereo::parallaxDraws : stereo::fixedDraws).fetch_add(1, std::memory_order_relaxed);\n'
+     '      stereo::note_viewport(vw, vh);\n'
+     '    }\n'
+     '  }\n'))
+
+# Star Fox Guard diagnostic (2026-12-08): SFG_SURFACE_LOG hooks in the draw (the helpers are in graphics.py's surfaces.cpp
+# entry): colour render-target binds with draw counts after the targets resolve, and GPU-written textures a draw samples.
+REPLACEMENTS.setdefault('src/gfx/vulkan/draw.cpp', []).extend([
+    ('using namespace Latte;\nnamespace gfxvk {\nnamespace {\n',
+     'using namespace Latte;\nnamespace gfxvk {\n'
+     'extern int sfg_surf_start;  // StarFoxGuardRecomp diagnostic: SFG_SURFACE_LOG (surfaces.cpp); -1 = off\n'
+     'bool sfg_surf_window();\n'
+     'void sfg_surf_draw(const Surface* const* colors, const Surface* depth, const float* vp, uint32_t tl, uint32_t br);\n'
+     'void sfg_surf_sampled(const Surface* s);\n'
+     'namespace {\n'),
+    ('  rprof::mark(rprof::kTargets);\n',
+     '  rprof::mark(rprof::kTargets);\n'
+     '  if (sfg_surf_start >= 0 && sfg_surf_window()) {  // StarFoxGuardRecomp diagnostic: SFG_SURFACE_LOG, a colour bind\n'
+     '    auto reg = [&](uint32_t i) { float v; std::memcpy(&v, &r[i], 4); return v; };\n'
+     '    const float vpv[4] = {reg(REGADDR::PA_CL_VPORT_XOFFSET) - reg(REGADDR::PA_CL_VPORT_XSCALE),\n'
+     '                          reg(REGADDR::PA_CL_VPORT_YOFFSET) - reg(REGADDR::PA_CL_VPORT_YSCALE),\n'
+     '                          reg(REGADDR::PA_CL_VPORT_XSCALE) * 2, reg(REGADDR::PA_CL_VPORT_YSCALE) * 2};\n'
+     '    const Surface* cs[8];\n'
+     '    for (int i = 0; i < 8; ++i) cs[i] = colors[i];\n'
+     '    sfg_surf_draw(cs, depth, vpv, r[REGADDR::PA_SC_GENERIC_SCISSOR_TL], r[REGADDR::PA_SC_GENERIC_SCISSOR_BR]);\n'
+     '  }\n'),
 ])

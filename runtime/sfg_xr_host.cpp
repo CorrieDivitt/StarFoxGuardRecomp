@@ -19,16 +19,35 @@
 //
 // Environment:
 //   SFG_VR=1 (or CT_VR=1)         turn VR on
+//   SFG_VR_STEREO=1              stereo 3D at VR start: the renderer's stock Full SBS mode (F1 overlay > 3D output), shown as two
+//                                TV quads, the left eye's picture to the left eye, the right eye's to the right (level 1)
+//   SFG_VR_STEREO_DEPTH=<f>      stereo depth (0..5) and
+//   SFG_VR_STEREO_CONV=<f>       convergence (10..10000) applied once at VR start; unset: what is saved/default. F1 sliders work live.
+//   SFG_VR_PARALLAX=0|1          head-coupled parallax of the stereo TV window (default 1 when SFG_VR_STEREO=1; 0: the stock fixed
+//                                eye offset). Each eye's position in the TV panel's frame drives the camera shift (x and y)
+//   SFG_VR_PARALLAX_GAIN=<f>     scale of that shift (default 1.0; 1.0: 0.032 m of head = depth*3.2 game units)
+//   SFG_VR_PARALLAX_MINW=<px>    parallax only on draws whose viewport is at least this wide (the main view); narrower draws (the small
+//                                security-camera feeds) get the fixed stereo offset. Default 480 (main view 640 passes, feeds 320 do not); 0: all draws
 //   SFG_VR_TV=width,x,y,z         TV panel: width in metres, centre in metres from the recentre point (default 2.4,0,0.1,-2.5)
 //   SFG_VR_PAD=width,x,y,z,tilt   GamePad panel, tilt back in degrees (default 0.45,0,-0.35,-0.55,35)
 //     (x right, y up, z backwards: -z is ahead; the offsets turn with the head's direction at the recentre)
+//   SFG_VR_SKY=<file.sfgscene>    level 2: a sky around the head, drawn behind the panels (SFG_VR_SKY_SCALE=<f>)
+//   SFG_VR_STAGE=<file.sfgscene|cube>  a stage model in the room (SFG_VR_STAGE_SCALE=<metres per unit, default 0.1>,
+//                                SFG_VR_STAGE_POS=x,y,z,yawDeg from the recentre point, default 0,-1.2,0,0); "cube": a 1 m test cube.
+//                                More switches and the file format: sfg_xr_scene.cpp. Both are drawn at headset rate by sfg_xr_scene.cpp
+//                                into per-eye swapchains and submitted as the first (rearmost) composition layer.
 //   WWHD_DRC_MODE                 set to "off" by VR when unset, so the separate GamePad window is not shown
 //
 // Controllers (OpenXR action set "gameplay"; users can rebind every action in SteamVR's binding editor):
 //   trigger ("select")   touches the GamePad panel where the controller's beam hits it (a dot shows the spot)
 //   thumbsticks          left stick -> GamePad left stick, right stick -> GamePad right stick
 //   face buttons         as the flat build maps an Xbox pad (by position): Xbox A -> GamePad B, B -> A, X -> Y, Y -> X
-//   squeeze ("tv_aim")   while held, the beam on the TV panel steers a virtual stick (SFG_VR_TVAIM*)
+//   right squeeze ("tv_aim") while held, the beam on the TV panel steers a virtual stick (SFG_VR_TVAIM*)
+//   left squeeze         while the left beam is on a panel (TV or GamePad): grab it. The GamePad follows the left controller
+//                        rigidly; the TV (both eye quads) only follows its position and keeps its orientation. Until released; the left stick then resizes it (up bigger, down smaller; ~1.5x per second at full
+//                        deflection, 0.1..8 m wide) and is NOT sent to the game. On release the layout is saved
+//   SFG_VR_LAYOUT_RESET=1       ignore and overwrite ./vr_layout.txt (the saved TV and GamePad pose and width). Precedence at
+//                               start: SFG_VR_TV / SFG_VR_PAD > vr_layout.txt > the defaults below
 //   right stick click    recentres the panels (like F8)
 //   SFG_VR_TVAIM=0              turn the TV-panel aim off (default on)
 //   SFG_VR_TVAIM_GAIN=2.0       stick = gain * offset from the TV's centre (offset -1..1 per axis)
@@ -40,7 +59,9 @@
 #ifdef CT_OPENXR
 #include "gfx/vulkan/backend.h"
 #include "gfx/vulkan/deferred_dispatch.h"
+#include "gfx/vulkan/stereo.h"  // stereo::frame, stereoRight (the stock stereo 3D mode)
 #include "input.h"
+#include "sfg_xr_scene.h"  // static 3D surroundings (sky + stage) as a projection layer behind the panels (level 2)
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
@@ -54,6 +75,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -71,12 +93,16 @@ struct PanelPlace {
     double width;     // metres; the height follows the picture's shape
     double x, y, z;   // the panel's centre
     double tiltBack;  // degrees: the top leans away from you (0: upright, facing you)
+    // a grabbed or saved layout: the orientation is this quaternion (relative to the recentre's turn), not tiltBack
+    bool useQ = false;
+    double qx = 0, qy = 0, qz = 0, qw = 1;
 };
 constexpr PanelPlace kTvDefault{2.4, 0.0, 0.1, -2.5, 0.0};
 constexpr PanelPlace kPadDefault{0.45, 0.0, -0.35, -0.55, 35.0};
 
-constexpr int kPanels = 2;  // 0: the TV, 1: the GamePad
-const char* const kPanelName[kPanels] = {"TV", "GamePad"};
+constexpr int kPanels = 3;  // 0: the TV, 1: the GamePad, 2: the TV's right-eye picture (stereo 3D only; same place as 0)
+constexpr int kRightEye = 2;
+const char* const kPanelName[kPanels] = {"TV", "GamePad", "TV right eye"};
 constexpr uint32_t kMaxSwapchainSide = 4096;
 constexpr int kMaxPanelFailures = 30;  // in a row: the panel is switched off
 
@@ -117,6 +143,8 @@ struct Host {
     bool formatsListed = false;
     Panel panel[kPanels];
     std::atomic<bool> firstPictureLogged{false};
+    bool stereoOn = false;                    // queue lock: the renderer shows a stereo mode and panel 2 follows the TV
+    bool stereoSwap = false;                  // queue lock: stereo::frame.swap (the left eye shows stereoRight)
     ~Host() {
         // process exit: end the frame loop; the runtime cleans up after the process
         stop = true;
@@ -212,6 +240,78 @@ PanelPlace place_from_env(const char* name, PanelPlace p) {
     return {v[0], v[1], v[2], v[3], v[4]};
 }
 
+// ---- The saved layout: ./vr_layout.txt, one line per panel: "tv|pad width x y z qx qy qz qw" (metres from the
+// recentre point as for SFG_VR_TV; the quaternion is relative to the recentre's turn). Written when a grab ends.
+constexpr const char* kLayoutFile = "vr_layout.txt";
+constexpr double kMinPanelWidth = 0.1, kMaxPanelWidth = 8.0;
+void place_quat(const PanelPlace& p, double q[4]) {
+    if (p.useQ) { q[0] = p.qx; q[1] = p.qy; q[2] = p.qz; q[3] = p.qw; return; }
+    const double tilt = -p.tiltBack * 3.14159265358979323846 / 180.0;
+    q[0] = std::sin(0.5 * tilt); q[1] = 0; q[2] = 0; q[3] = std::cos(0.5 * tilt);
+}
+// Horizon lock: removes the roll from an orientation (x y z w, normalised in place). The panel's normal (its +z) is kept; the new
+// x axis is cross(up, normal) so the top edge stays level. False (q untouched) when the normal is near vertical.
+bool level_quat(double q[4]) {
+    const double x = q[0], y = q[1], z = q[2], w = q[3];
+    const double nx = 2 * (x * z + w * y), ny = 2 * (y * z - w * x), nz = 1 - 2 * (x * x + y * y);
+    if (!(std::fabs(ny) < 0.98)) return false;
+    const double h = std::sqrt(nx * nx + nz * nz);
+    const double ax = nz / h, az = -nx / h;                    // x axis = normalize(cross(up, n)), ay = 0
+    const double bx = ny * az, by = nz * ax - nx * az, bz = -ny * ax;  // y axis = cross(n, x)
+    const double m00 = ax, m10 = 0, m20 = az, m01 = bx, m11 = by, m21 = bz, m02 = nx, m12 = ny, m22 = nz;
+    double r[4];
+    const double tr = m00 + m11 + m22;
+    if (tr > 0) { const double t = std::sqrt(tr + 1) * 2; r[3] = 0.25 * t; r[0] = (m21 - m12) / t; r[1] = (m02 - m20) / t; r[2] = (m10 - m01) / t; }
+    else if (m00 > m11 && m00 > m22) { const double t = std::sqrt(1 + m00 - m11 - m22) * 2; r[3] = (m21 - m12) / t; r[0] = 0.25 * t; r[1] = (m01 + m10) / t; r[2] = (m02 + m20) / t; }
+    else if (m11 > m22) { const double t = std::sqrt(1 + m11 - m00 - m22) * 2; r[3] = (m02 - m20) / t; r[0] = (m01 + m10) / t; r[1] = 0.25 * t; r[2] = (m12 + m21) / t; }
+    else { const double t = std::sqrt(1 + m22 - m00 - m11) * 2; r[3] = (m10 - m01) / t; r[0] = (m02 + m20) / t; r[1] = (m12 + m21) / t; r[2] = 0.25 * t; }
+    const double n = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]);
+    for (int i = 0; i < 4; ++i) q[i] = r[i] / n;
+    return true;
+}
+void save_layout(const char* why) {
+    std::FILE* f = std::fopen(kLayoutFile, "w");
+    if (!f) { LOG("[sfg vr] layout: could not write %s (%s)", kLayoutFile, why); return; }
+    std::fprintf(f, "# Star Fox Guard VR panel layout: name width x y z qx qy qz qw (metres from the recentre point)\n");
+    for (int i = 0; i < 2; ++i) {
+        const PanelPlace& p = g.panel[i].place;
+        double q[4];
+        place_quat(p, q);
+        std::fprintf(f, "%s %.5f %.5f %.5f %.5f %.6f %.6f %.6f %.6f\n", i ? "pad" : "tv", p.width, p.x, p.y, p.z, q[0], q[1], q[2], q[3]);
+    }
+    std::fclose(f);
+    LOG("[sfg vr] layout saved (%s) to %s: TV width %.2f at (%.2f, %.2f, %.2f); GamePad width %.2f at (%.2f, %.2f, %.2f)", why, kLayoutFile,
+        g.panel[0].place.width, g.panel[0].place.x, g.panel[0].place.y, g.panel[0].place.z,
+        g.panel[1].place.width, g.panel[1].place.x, g.panel[1].place.y, g.panel[1].place.z);
+}
+// fills out[i] and have[i] for the panels the file has; false when there is no file
+bool load_layout(PanelPlace out[2], bool have[2]) {
+    std::FILE* f = std::fopen(kLayoutFile, "r");
+    if (!f) return false;
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+        char name[8];
+        double v[8];
+        if (std::sscanf(line, "%7s %lf %lf %lf %lf %lf %lf %lf %lf", name, v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7) != 9) continue;
+        const int i = !std::strcmp(name, "tv") ? 0 : !std::strcmp(name, "pad") ? 1 : -1;
+        const double n = std::sqrt(v[4] * v[4] + v[5] * v[5] + v[6] * v[6] + v[7] * v[7]);
+        bool finite = n > 1e-6;
+        for (double x : v) finite = finite && std::isfinite(x);
+        if (i < 0 || !finite || !(v[0] >= kMinPanelWidth && v[0] <= kMaxPanelWidth)) continue;
+        PanelPlace p{v[0], v[1], v[2], v[3], 0.0};
+        p.useQ = true;
+        p.qx = v[4] / n; p.qy = v[5] / n; p.qz = v[6] / n; p.qw = v[7] / n;
+        if (i == 0) {  // the TV is horizon locked: an older saved roll comes back level
+            double q[4] = {p.qx, p.qy, p.qz, p.qw};
+            if (level_quat(q)) { p.qx = q[0]; p.qy = q[1]; p.qz = q[2]; p.qw = q[3]; }
+        }
+        out[i] = p;
+        have[i] = true;
+    }
+    std::fclose(f);
+    return true;
+}
+
 const char* result_text(XrResult r) {
     static thread_local char text[XR_MAX_RESULT_STRING_SIZE];
     if (g.instance && XR_SUCCEEDED(xrResultToString(g.instance, r, text))) return text;
@@ -274,8 +374,24 @@ const char* format_name(int64_t f) {
 bool start_instance() {
     if (g_tried) return g.instance != XR_NULL_HANDLE;
     g_tried = true;
-    g.panel[0].place = place_from_env("SFG_VR_TV", kTvDefault);
-    g.panel[1].place = place_from_env("SFG_VR_PAD", kPadDefault);
+    {   // precedence: SFG_VR_TV / SFG_VR_PAD > ./vr_layout.txt > the defaults; SFG_VR_LAYOUT_RESET=1 ignores and overwrites the file
+        PanelPlace saved[2] = {kTvDefault, kPadDefault};
+        bool have[2] = {false, false};
+        const char* rs = std::getenv("SFG_VR_LAYOUT_RESET");
+        const bool reset = rs && rs[0] == '1';
+        const bool fileFound = !reset && load_layout(saved, have);
+        auto envSet = [](const char* n) { const char* e = std::getenv(n); return e && *e; };
+        const char* const envName[2] = {"SFG_VR_TV", "SFG_VR_PAD"};
+        const PanelPlace defaults[2] = {kTvDefault, kPadDefault};
+        for (int i = 0; i < 2; ++i) {
+            const bool fromEnv = envSet(envName[i]);
+            g.panel[i].place = fromEnv ? place_from_env(envName[i], defaults[i]) : saved[i];
+            LOG("[sfg vr] layout: %s panel from %s", kPanelName[i], fromEnv ? envName[i] : have[i] ? kLayoutFile : reset ? "the defaults (SFG_VR_LAYOUT_RESET=1)" : "the defaults");
+        }
+        if (reset) save_layout("reset");
+        else if (fileFound) LOG("[sfg vr] layout: read %s", kLayoutFile);
+    }
+    g.panel[kRightEye].place = g.panel[0].place;
     uint32_t count = 0;
     if (!ok(xrEnumerateInstanceExtensionProperties(nullptr, 0, &count, nullptr),
             "listing the VR runtime's extensions (is a VR runtime installed and active?)")) {
@@ -393,10 +509,27 @@ XrPosef panel_pose(const PanelPlace& p) {
     pose.position.z = float(g_ref.pos[2] - p.x * s + p.z * c);
     const double yaw = std::atan2(s, c);
     const XrQuaternionf turn{0, float(std::sin(0.5 * yaw)), 0, float(std::cos(0.5 * yaw))};
-    const double tilt = -p.tiltBack * 3.14159265358979323846 / 180.0;  // about x: negative lifts the front's normal up
-    const XrQuaternionf lean{float(std::sin(0.5 * tilt)), 0, 0, float(std::cos(0.5 * tilt))};
+    double q[4];  // the lean: tiltBack about x (negative lifts the front's normal up), or a grabbed/saved orientation
+    place_quat(p, q);
+    const XrQuaternionf lean{float(q[0]), float(q[1]), float(q[2]), float(q[3])};
     pose.orientation = quat_mul(turn, lean);
     return pose;
+}
+
+// The inverse of panel_pose: the place (offset and orientation relative to the recentre) of a pose in the base space.
+void set_place_from_world(PanelPlace& p, const XrPosef& w) {
+    const double s = g_ref.sinYaw, c = g_ref.cosYaw;
+    const double dx = w.position.x - g_ref.pos[0], dz = w.position.z - g_ref.pos[2];
+    p.x = dx * c - dz * s;
+    p.y = w.position.y - g_ref.pos[1];
+    p.z = dx * s + dz * c;
+    const double yaw = std::atan2(s, c);
+    const XrQuaternionf turnBack{0, float(-std::sin(0.5 * yaw)), 0, float(std::cos(0.5 * yaw))};
+    const XrQuaternionf q = quat_mul(turnBack, w.orientation);
+    const double n = std::sqrt(double(q.x) * q.x + double(q.y) * q.y + double(q.z) * q.z + double(q.w) * q.w);
+    if (n < 1e-6) return;
+    p.useQ = true;
+    p.qx = q.x / n; p.qy = q.y / n; p.qz = q.z / n; p.qw = q.w / n;
 }
 
 // ---- Controllers: actions, bindings, and the per-frame reading (frame loop thread)
@@ -408,10 +541,75 @@ V3 rotate(const XrQuaternionf& q, V3 v) {  // q * v * q^-1
             v.z + q.w * t.z + (q.x * t.y - q.y * t.x)};
 }
 XrQuaternionf conjugate(const XrQuaternionf& q) { return {-q.x, -q.y, -q.z, q.w}; }
+XrPosef pose_mul(const XrPosef& a, const XrPosef& b) {  // a then b: b expressed in a's frame, placed in a's parent
+    const V3 t = rotate(a.orientation, {b.position.x, b.position.y, b.position.z});
+    XrPosef r{};
+    r.position = {float(a.position.x + t.x), float(a.position.y + t.y), float(a.position.z + t.z)};
+    r.orientation = quat_mul(a.orientation, b.orientation);
+    return r;
+}
+XrPosef pose_inverse(const XrPosef& a) {
+    const XrQuaternionf q = conjugate(a.orientation);
+    const V3 t = rotate(q, {-double(a.position.x), -double(a.position.y), -double(a.position.z)});
+    XrPosef r{};
+    r.position = {float(t.x), float(t.y), float(t.z)};
+    r.orientation = q;
+    return r;
+}
+
+// ---- Head-coupled parallax for the TV's stereo 3D window (SFG_VR_PARALLAX, default 1 when SFG_VR_STEREO=1; _GAIN default 1.0).
+// Each frame: each eye's position (xrLocateViews) in the TV panel's frame (metres, x right, y up, from the panel centre) times
+// k = depth * 3.2 / 0.032 * gain (game units; the stock fixed offset +-0.032 m <-> +-depth*3.2) becomes the eye's camera
+// offset (x, y) in stereo_projection.h (project_eye / apply_eye_rows). Head Z is ignored. Frame loop thread.
+void update_parallax(XrTime time) {
+    static const bool wanted = [] {
+        const char* s = std::getenv("SFG_VR_STEREO");
+        if (!(s && s[0] == '1')) return false;
+        const char* e = std::getenv("SFG_VR_PARALLAX");
+        return !(e && e[0] == '0');
+    }();
+    if (!wanted) return;
+    static const double gain = [] { const char* e = std::getenv("SFG_VR_PARALLAX_GAIN"); return e && *e ? std::atof(e) : 1.0; }();
+    static auto lastLog = std::chrono::steady_clock::now();
+    if (stereo::requestedMode.load() == stereo::Off || !g_ref.valid) { stereo::parallaxOn.store(false); return; }
+    XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = time;
+    li.space = g.base;
+    XrViewState vs{XR_TYPE_VIEW_STATE};
+    XrView views[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t n = 0;
+    if (!XR_SUCCEEDED(xrLocateViews(g.session, &li, &vs, 2, &n, views)) || n != 2 ||
+        !(vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT))
+        return;  // no head pose this frame: keep what was set (off until the first valid pose)
+    const XrPosef tv = panel_pose(g.panel[0].place);
+    const XrQuaternionf inv = conjugate(tv.orientation);
+    const double k = double(stereo::requestedDepth.load()) * stereo::eyeDistanceAtUnitDepth / 0.032 * gain;
+    const bool swap = stereo::requestedSwap.load();
+    V3 local[2];
+    for (int u = 0; u < 2; ++u) {  // user eye u (0 left) in the TV panel's frame
+        const XrVector3f& p = views[u].pose.position;
+        local[u] = rotate(inv, {double(p.x) - tv.position.x, double(p.y) - tv.position.y, double(p.z) - tv.position.z});
+    }
+    for (int r = 0; r < 2; ++r) {  // render eye r (0 = the stock left eye, offset < 0) is shown to user eye r (or the other one when swapped)
+        const V3& l = local[swap ? 1 - r : r];
+        stereo::parallaxX[r].store(float(l.x * k));
+        stereo::parallaxY[r].store(float(l.y * k));
+    }
+    stereo::parallaxOn.store(true);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastLog >= std::chrono::seconds(2)) {
+        lastLog = now;
+        LOG("[sfg parallax] on, k %.1f (depth %.2f gain %.2f) swap %d | render eye 0: ex %.2f ey %.2f | render eye 1: ex %.2f ey %.2f units "
+            "(left eye in TV frame %.3f %.3f %.3f m, right %.3f %.3f %.3f m)",
+            k, stereo::requestedDepth.load(), gain, swap ? 1 : 0, stereo::parallaxX[0].load(), stereo::parallaxY[0].load(),
+            stereo::parallaxX[1].load(), stereo::parallaxY[1].load(), local[0].x, local[0].y, local[0].z, local[1].x, local[1].y, local[1].z);
+    }
+}
 
 // Where a ray from `aim` (forward = -z of the pose) meets a quad of the given size at `panel` (facing +z). The
 // panel's front only. lx, ly: metres from the centre, x right, y up.
-struct Hit { bool hit = false; double lx = 0, ly = 0; };
+struct Hit { bool hit = false; double lx = 0, ly = 0, t = 0; };
 Hit intersect(const XrPosef& aim, const XrPosef& panel, double width, double height) {
     Hit r;
     const V3 o{aim.position.x, aim.position.y, aim.position.z};
@@ -428,6 +626,7 @@ Hit intersect(const XrPosef& aim, const XrPosef& panel, double width, double hei
     r.hit = true;
     r.lx = local.x;
     r.ly = local.y;
+    r.t = t;
     return r;
 }
 
@@ -754,7 +953,7 @@ void update_input(XrTime time) {
         std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
         for (int i = 0; i < kPanels; ++i) {
             const Panel& p = g.panel[i];
-            if (!p.hasPicture || !p.swapchain || !p.width || !p.height) continue;
+            if (i == kRightEye || !p.hasPicture || !p.swapchain || !p.width || !p.height) continue;  // the right-eye copy has no beam target
             panelOn[i] = true;
             panelPose[i] = panel_pose(p.place);
             panelW[i] = p.place.width;
@@ -762,6 +961,8 @@ void update_input(XrTime time) {
         }
     }
     bool trigger[2] = {false, false}, squeeze[2] = {false, false};
+    XrPosef aimPose[2]{};
+    bool aimOk[2] = {false, false};
     Hit hit[2][kPanels];
     for (int h = 0; h < 2; ++h) {
         trigger[h] = get_bool(ctl.select, ctl.hand[h]);
@@ -771,6 +972,8 @@ void update_input(XrTime time) {
         if (!ctl.aimSpace[h] || !XR_SUCCEEDED(xrLocateSpace(ctl.aimSpace[h], g.base, time, &loc)) ||
             (loc.locationFlags & need) != need)
             continue;
+        aimPose[h] = loc.pose;
+        aimOk[h] = true;
         for (int i = 0; i < kPanels; ++i)
             if (panelOn[i]) hit[h][i] = intersect(loc.pose, panelPose[i], panelW[i], panelH[i]);
     }
@@ -778,6 +981,77 @@ void update_input(XrTime time) {
         *u = float(std::min(1.0, std::max(0.0, 0.5 + hit[h][i].lx / panelW[i])));
         *v = float(std::min(1.0, std::max(0.0, 0.5 - hit[h][i].ly / panelH[i])));  // quad +y is up; the picture's y runs down
     };
+    // Panel grab (left squeeze): a press while the left beam is on the TV or the GamePad grabs that panel; it follows the left
+    // controller rigidly (the grab-time offset in position and orientation) until the squeeze is released. The left stick
+    // resizes it meanwhile and is not sent to the game. The TV's right-eye copy takes the TV's place and width in the frame.
+    static int grabbed = -1;
+    static XrPosef grabOffset{};
+    static bool wasSqueezeL = false;
+    static auto lastUpdate = std::chrono::steady_clock::now();
+    const auto nowT = std::chrono::steady_clock::now();
+    const double dt = std::min(0.1, std::chrono::duration<double>(nowT - lastUpdate).count());
+    lastUpdate = nowT;
+    const float resizeStick = s.lsy;
+    const float nudgeStickX = s.rsx, nudgeStickY = s.rsy;
+    if (grabbed >= 0) {
+        if (!squeeze[0]) {
+            LOG("[sfg vr] grab ended: %s panel width %.2f m at (%.2f, %.2f, %.2f)", kPanelName[grabbed], g.panel[grabbed].place.width,
+                g.panel[grabbed].place.x, g.panel[grabbed].place.y, g.panel[grabbed].place.z);
+            grabbed = -1;
+            save_layout("grab end");
+        } else if (aimOk[0]) {
+            PanelPlace& pl = g.panel[grabbed].place;
+            if (std::fabs(resizeStick) > 0.15f) {  // dead zone, then smooth: 1.5x per second at full deflection
+                const double d = (std::fabs(resizeStick) - 0.15) / 0.85 * (resizeStick < 0 ? -1.0 : 1.0);
+                pl.width = std::min(kMaxPanelWidth, std::max(kMinPanelWidth, pl.width * std::exp(std::log(1.5) * d * dt)));
+            }
+            {   // right stick nudges the held panel: Y up/down (world up), X further (right) / closer (left) along the horizontal head-to-panel
+                // direction, SFG_VR_NUDGE_SPEED m/s (default 1) at full deflection. Accumulated into grabOffset so the hand-follow keeps it.
+                static const double nudgeSpeed = [] { const char* e = std::getenv("SFG_VR_NUDGE_SPEED"); return e && *e ? std::atof(e) : 1.0; }();
+                auto dz = [](float v) { return std::fabs(v) > 0.15f ? (std::fabs(v) - 0.15) / 0.85 * (v < 0 ? -1.0 : 1.0) : 0.0; };
+                const double nx = dz(nudgeStickX), ny = dz(nudgeStickY);
+                if (nx != 0 || ny != 0) {
+                    V3 d{0, ny * nudgeSpeed * dt, 0};
+                    XrSpaceLocation hl{XR_TYPE_SPACE_LOCATION};
+                    double hx = panelPose[grabbed].position.x, hz = panelPose[grabbed].position.z;
+                    if (g.view && XR_SUCCEEDED(xrLocateSpace(g.view, g.base, time, &hl)) &&
+                        (hl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+                        hx -= hl.pose.position.x; hz -= hl.pose.position.z;
+                    } else {
+                        hx -= g_ref.pos[0]; hz -= g_ref.pos[2];
+                    }
+                    const double hn = std::sqrt(hx * hx + hz * hz);
+                    if (hn > 0.05) { d.x = hx / hn * nx * nudgeSpeed * dt; d.z = hz / hn * nx * nudgeSpeed * dt; }
+                    const V3 t = rotate(conjugate(aimPose[0].orientation), d);  // world step -> the controller's frame
+                    grabOffset.position.x += float(t.x); grabOffset.position.y += float(t.y); grabOffset.position.z += float(t.z);
+                }
+            }
+            if (grabbed == 0) {  // the TV (and its right-eye copy): follows the hand fully but horizon locked (no roll)
+                const double kq[4] = {pl.qx, pl.qy, pl.qz, pl.qw};
+                const bool hadQ = pl.useQ;
+                XrPosef w = pose_mul(aimPose[0], grabOffset);
+                double wq[4] = {w.orientation.x, w.orientation.y, w.orientation.z, w.orientation.w};
+                const bool lev = level_quat(wq);
+                if (lev) w.orientation = {float(wq[0]), float(wq[1]), float(wq[2]), float(wq[3])};
+                set_place_from_world(pl, w);
+                if (!lev && hadQ) { pl.qx = kq[0]; pl.qy = kq[1]; pl.qz = kq[2]; pl.qw = kq[3]; }  // normal near vertical: keep the last orientation
+            } else {
+                set_place_from_world(pl, pose_mul(aimPose[0], grabOffset));
+            }
+        }
+    } else if (squeeze[0] && !wasSqueezeL && aimOk[0]) {
+        int pick = -1;
+        for (int i = 0; i < 2; ++i)  // the TV or the GamePad: the nearer one the beam hits
+            if (panelOn[i] && hit[0][i].hit && (pick < 0 || hit[0][i].t < hit[0][pick].t)) pick = i;
+        if (pick >= 0) {
+            grabbed = pick;
+            grabOffset = pose_mul(pose_inverse(aimPose[0]), panelPose[pick]);
+            pulse(0);
+            LOG("[sfg vr] grab started: %s panel, width %.2f m", kPanelName[pick], g.panel[pick].place.width);
+        }
+    }
+    wasSqueezeL = squeeze[0];
+    if (grabbed >= 0) s.lsx = s.lsy = s.rsx = s.rsy = 0;  // the left stick resizes, the right nudges: the game gets neither
     // GamePad touch: the first hand whose trigger goes down on the panel owns it until released (or the beam leaves)
     static int owner = -1;
     static bool wasTrigger[2] = {false, false};
@@ -803,7 +1077,7 @@ void update_input(XrTime time) {
     // TV aim
     static bool aimLogged = false;
     if (g_tvaim.on)
-        for (int h = 1; h >= 0 && !s.tvaim; --h)
+        for (int h = 1; h >= 1 && !s.tvaim; --h)  // the right hand only: the left squeeze grabs panels
             if (squeeze[h] && hit[h][0].hit) {
                 s.tvaim = true;
                 s.tvx = float(std::min(1.0, std::max(-1.0, hit[h][0].lx / (panelW[0] * 0.5))));
@@ -817,7 +1091,7 @@ void update_input(XrTime time) {
     // dots: the beam's spot on the GamePad panel (always), on the TV panel while tv_aim is held
     for (int h = 0; h < 2; ++h) {
         if (hit[h][1].hit) { s.dot[1][h].on = true; uv(h, 1, &s.dot[1][h].u, &s.dot[1][h].v); s.dot[1][h].pressed = trigger[h]; }
-        if (g_tvaim.on && squeeze[h] && hit[h][0].hit) { s.dot[0][h].on = true; uv(h, 0, &s.dot[0][h].u, &s.dot[0][h].v); s.dot[0][h].pressed = true; }
+        if (g_tvaim.on && h == 1 && squeeze[h] && hit[h][0].hit) { s.dot[0][h].on = true; uv(h, 0, &s.dot[0][h].u, &s.dot[0][h].v); s.dot[0][h].pressed = true; }
     }
     std::lock_guard<std::mutex> lock(g_snap_mu);
     s.pending = g_snap.pending | pressedNow;
@@ -924,6 +1198,8 @@ void frame_loop() {
     bool running = false;
     int failures = 0;  // in a row: the loop gives up after 20
     bool announcedLayers = false;
+    bool announcedStereo = false;
+    struct SceneGuard { ~SceneGuard() { sfgscene::shutdown(); } } sceneGuard;  // frees the scene's GPU objects and swapchains when the loop ends
     auto give_up = [&](const char* why) {
         LOG("[sfg vr] %s; VR stopped, the game continues flat", why);
         g.running = false;
@@ -999,36 +1275,70 @@ void frame_loop() {
             }
         }
         update_input(fs.predictedDisplayTime);  // controllers: only while FOCUSED
+        update_parallax(fs.predictedDisplayTime);  // head-coupled parallax of the stereo TV (SFG_VR_PARALLAX)
+        // level 2: the sky/stage projection layer (null when no scene is loaded); drawn here, before the queue lock below is
+        // taken, because sfgscene::frame takes that lock itself for its acquire/submit/release
+        const XrCompositionLayerBaseHeader* sceneLayer = nullptr;
+        if (fs.shouldRender && g_ref.valid && sfgscene::active()) {
+            sfgscene::Ref ref;
+            ref.sinYaw = g_ref.sinYaw;
+            ref.cosYaw = g_ref.cosYaw;
+            for (int i = 0; i < 3; ++i) ref.pos[i] = g_ref.pos[i];
+            sceneLayer = sfgscene::frame(g.base, fs.predictedDisplayTime, ref);
+        }
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
         ei.displayTime = fs.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        XrCompositionLayerQuad quad[kPanels]{{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
-        const XrCompositionLayerBaseHeader* layers[kPanels]{};
+        XrCompositionLayerQuad quad[kPanels];
+        for (auto& q : quad) q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+        const XrCompositionLayerBaseHeader* layers[kPanels + 1]{};
         uint32_t layerCount = 0;
         // from here to xrEndFrame under the queue lock: a panel's picture is released and shown consistently
         std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
         if (fs.shouldRender && g_ref.valid) {
-            for (int i = 0; i < kPanels; ++i) {
+            // stereo 3D: the TV shows as two quads, one per eye (the left eye's picture is R.tv.scan, the right eye's
+            // stereoRight.scan; swapped when the renderer's swap flag is set); only once both pictures exist
+            const bool stereoShown = g.stereoOn && g.panel[0].hasPicture && g.panel[0].swapchain &&
+                                     g.panel[kRightEye].hasPicture && g.panel[kRightEye].swapchain;
+            auto add_quad = [&](int i, XrEyeVisibility eye) {
                 Panel& p = g.panel[i];
-                if (!p.hasPicture || !p.swapchain || !p.width || !p.height) continue;
+                if (!p.hasPicture || !p.swapchain || !p.width || !p.height) return;
+                const Panel& shape = g.panel[i == kRightEye ? 0 : i];  // the right eye: the TV's place and size
                 XrCompositionLayerQuad& q = quad[layerCount];
                 q.layerFlags = 0;
                 q.space = g.base;
-                q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                q.eyeVisibility = eye;
                 q.subImage.swapchain = p.swapchain;
                 q.subImage.imageRect = {{0, 0}, {int32_t(p.width), int32_t(p.height)}};
                 q.subImage.imageArrayIndex = 0;
-                q.pose = panel_pose(p.place);
-                q.size = {float(p.place.width), float(p.place.width * double(p.height) / double(p.width))};
+                q.pose = panel_pose(shape.place);
+                q.size = {float(shape.place.width), float(shape.place.width * double(p.height) / double(p.width))};
                 layers[layerCount] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&q);
                 ++layerCount;
+            };
+            if (stereoShown) {
+                add_quad(g.stereoSwap ? kRightEye : 0, XR_EYE_VISIBILITY_LEFT);
+                add_quad(g.stereoSwap ? 0 : kRightEye, XR_EYE_VISIBILITY_RIGHT);
+                if (!announcedStereo) {
+                    announcedStereo = true;
+                    LOG("[sfg vr] stereo 3D: the TV shows as two eye quads (swap %d)", g.stereoSwap ? 1 : 0);
+                }
+            } else {
+                add_quad(0, XR_EYE_VISIBILITY_BOTH);
             }
+            add_quad(1, XR_EYE_VISIBILITY_BOTH);  // the GamePad panel
+        }
+        const uint32_t panelCount = layerCount;
+        if (sceneLayer) {  // the surroundings go first: the panels are drawn over them
+            std::memmove(layers + 1, layers, layerCount * sizeof layers[0]);
+            layers[0] = sceneLayer;
+            ++layerCount;
         }
         ei.layerCount = layerCount;
         ei.layers = layerCount ? layers : nullptr;
         if (layerCount && !announcedLayers) {
             announcedLayers = true;
-            LOG("[sfg vr] showing %u panel(s) in %s space", layerCount, g.baseName);
+            LOG("[sfg vr] showing %u panel(s)%s in %s space", panelCount, sceneLayer ? " over the scene layer" : "", g.baseName);
         }
         if (ok(xrEndFrame(g.session, &ei), "xrEndFrame")) failures = 0;
         else if (++failures > 20) { give_up("the VR runtime keeps failing"); return; }
@@ -1079,7 +1389,12 @@ bool make_swapchain(int i, VkFormat source, bool linearValues, VkExtent3D pictur
         for (int64_t f : g.formats)
             if (p.format == VK_FORMAT_UNDEFINED && f == int64_t(w)) p.format = w;
     if (p.format == VK_FORMAT_UNDEFINED) {
-        LOG("[sfg vr] the headset offers no 8-bit RGBA image format for the %s panel; no picture", kPanelName[i]);
+        static bool logged[kPanels]{};  // once per panel: the reason does not change between attempts
+        if (!logged[i]) {
+            logged[i] = true;
+            LOG("[sfg vr] the headset offers no 8-bit %s image format for the %s panel (game picture format %d, %s values); no picture",
+                encode ? "sRGB RGBA" : "UNORM RGBA", kPanelName[i], int(source), linearValues ? "linear" : "display-encoded");
+        }
         return false;
     }
     XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
@@ -1104,6 +1419,77 @@ bool make_swapchain(int i, VkFormat source, bool linearValues, VkExtent3D pictur
     LOG("[sfg vr] %s panel: swapchain %ux%u, format %s (%d); game picture format %d, %s values", kPanelName[i], p.width,
         p.height, format_name(int64_t(p.format)), int(p.format), int(source), linearValues ? "linear" : "display-encoded");
     return true;
+}
+
+// ---- Stereo 3D (level 1): the renderer's stock stereo mode (F1 overlay > 3D output) draws the scene once per eye;
+// the right eye's picture is stereoRight.scan. Both helpers run on the render thread (sfg_xr_record).
+
+// SFG_VR_STEREO=1 (+ SFG_VR_STEREO_DEPTH / SFG_VR_STEREO_CONV): applied once, at VR start (after the saved settings
+// were loaded, so they win over those); after that the F1 sliders are free.
+void stereo_switch() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    const char* e = std::getenv("SFG_VR_STEREO");
+    if (!(e && e[0] == '1')) return;
+    stereo::set_mode(stereo::FullSBS);
+    LOG("[sfg vr] SFG_VR_STEREO=1: stereo mode Full SBS");
+    if (const char* d = std::getenv("SFG_VR_STEREO_DEPTH"); d && *d) {
+        stereo::set_depth(float(std::atof(d)));
+        LOG("[sfg vr] SFG_VR_STEREO_DEPTH=%s: stereo depth %.3f", d, stereo::requestedDepth.load());
+    }
+    if (const char* c = std::getenv("SFG_VR_STEREO_CONV"); c && *c) {
+        stereo::set_convergence(float(std::atof(c)));
+        LOG("[sfg vr] SFG_VR_STEREO_CONV=%s: stereo convergence %.1f", c, stereo::requestedConvergence.load());
+    }
+}
+
+// Once per ~2 s while a stereo mode is on (or SFG_VR_STEREO is set): the "[sfg stereo]" line. The counters are
+// per eye since the last line: projection rows project_eye rewrote (stereo_projection.h), draws recorded and draws
+// that had a camera shift (draw.cpp). If the eye-1 numbers stay 0 while the mode is on, the stock mode does not
+// reach the game's camera (or draws no second eye).
+void stereo_diagnostic() {
+    static const bool asked = [] { const char* e = std::getenv("SFG_VR_STEREO"); return e && e[0] == '1'; }();
+    static auto last = std::chrono::steady_clock::now();
+    static uint64_t prevRows[2]{}, prevDraws[2]{}, prevShifted[2]{}, prevPar = 0, prevFixed = 0;
+    if (stereo::frame.mode == stereo::Off && !asked) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(2)) return;
+    last = now;
+    uint64_t rows[2], draws[2], shifted[2];
+    for (int e = 0; e < 2; ++e) {
+        rows[e] = stereo::projectedRows[e].load(std::memory_order_relaxed);
+        draws[e] = stereo::eyeDraws[e].load(std::memory_order_relaxed);
+        shifted[e] = stereo::eyeShiftedDraws[e].load(std::memory_order_relaxed);
+    }
+    static const char* const kModeName[] = {"Off", "HalfSBS", "FullSBS", "TAB"};
+    const int m = stereo::frame.mode;
+    LOG("[sfg stereo] mode %s, depth %.3f, convergence %.1f, swap %d | projection rows rewritten since last line: left %llu right %llu | "
+        "draws: left %llu right %llu (with camera shift: left %llu right %llu) | right-eye scan %s",
+        m >= 0 && m < 4 ? kModeName[m] : "?", stereo::frame.depth, stereo::frame.convergence, stereo::frame.swap ? 1 : 0,
+        (unsigned long long)(rows[0] - prevRows[0]), (unsigned long long)(rows[1] - prevRows[1]),
+        (unsigned long long)(draws[0] - prevDraws[0]), (unsigned long long)(draws[1] - prevDraws[1]),
+        (unsigned long long)(shifted[0] - prevShifted[0]), (unsigned long long)(shifted[1] - prevShifted[1]),
+        gfxvk::stereoRight.scan ? "yes" : "no");
+    for (int e = 0; e < 2; ++e) { prevRows[e] = rows[e]; prevDraws[e] = draws[e]; prevShifted[e] = shifted[e]; }
+    // Parallax only on the main view: left-eye draws with a camera shift that got head-coupled parallax / the fixed offset since the
+    // last line, and the viewport sizes (since start, widest counts first, top 6) of those draws.
+    const uint64_t par = stereo::parallaxDraws.load(std::memory_order_relaxed), fix = stereo::fixedDraws.load(std::memory_order_relaxed);
+    struct Vp { uint32_t key; uint64_t n; } vps[stereo::kViewportSlots];
+    int nvp = 0;
+    for (int i = 0; i < stereo::kViewportSlots; ++i) {
+        const uint32_t k = stereo::viewportKey[i].load(std::memory_order_relaxed);
+        if (k) vps[nvp++] = {k, stereo::viewportCount[i].load(std::memory_order_relaxed)};
+    }
+    std::sort(vps, vps + nvp, [](const Vp& a, const Vp& b) { return a.n > b.n; });
+    std::string vpText;
+    for (int i = 0; i < nvp && i < 6; ++i) {
+        char b[48]; std::snprintf(b, sizeof b, " %ux%u:%llu", vps[i].key >> 16, vps[i].key & 0xFFFF, (unsigned long long)vps[i].n);
+        vpText += b;
+    }
+    LOG("[sfg stereo] parallax split (viewport width >= %.0f px; feeds: depth x%.2f, conv %.2f): draws with parallax %llu, with fixed offset %llu since last line | viewports seen (since start, WxH:draws):%s",
+        stereo::parallax_min_width(), stereo::feed_depth(), stereo::feed_conv() > 0 ? stereo::feed_conv() : double(stereo::requestedConvergence.load()), (unsigned long long)(par - prevPar), (unsigned long long)(fix - prevFixed), vpText.c_str());
+    prevPar = par; prevFixed = fix;
 }
 
 }  // namespace
@@ -1212,6 +1598,7 @@ void sfg_xr_vk_ready(VkInstance instance, VkPhysicalDevice physical, VkDevice de
         "(%.2f, %.2f, %.2f) tilted %.0f degrees); waiting for the headset; F8 recentres",
         g.baseName, g.panel[0].place.width, g.panel[0].place.x, g.panel[0].place.y, g.panel[0].place.z,
         g.panel[1].place.width, g.panel[1].place.x, g.panel[1].place.y, g.panel[1].place.z, g.panel[1].place.tiltBack);
+    sfgscene::configure(g.instance, g.system, g.session);  // SFG_VR_SKY / SFG_VR_STAGE: load the files (no-op when unset)
     g.thread = std::thread(frame_loop);
 }
 
@@ -1219,26 +1606,35 @@ void sfg_xr_vk_ready(VkInstance instance, VkPhysicalDevice physical, VkDevice de
 // the GamePad scan into their panels' swapchain images, in the renderer's command buffer.
 void sfg_xr_record() {
     using namespace gfxvk;
+    stereo_diagnostic();
     if (!g.running) return;
-    Screen* const screen[kPanels] = {&R.tv, &R.drc};
+    stereo_switch();
+    const bool stereoNow = stereo::frame.mode != stereo::Off;  // render thread: the mode this frame was drawn in
+    Screen* const screen[kPanels] = {&R.tv, &R.drc, &stereoRight};
     Surface* source[kPanels]{};
     VkExtent3D extent[kPanels]{};
     for (int i = 0; i < kPanels; ++i) {
+        if (i == kRightEye && !stereoNow) continue;
         Surface* s = screen[i]->scan.get();
         if (!s || !s->image || g.panel[i].off) continue;  // no scan (yet): that panel is skipped
-        extent[i] = scan_display_extent(*screen[i]);
+        extent[i] = scan_display_extent(*screen[i]);  // the right eye: its own image's extent (not a doubled canvas)
         if (extent[i].width && extent[i].height) source[i] = s;
     }
-    if (!source[0] && !source[1]) return;
     {
         // the runtime may use the queue in any of these calls, making the swapchains included
         std::lock_guard<std::mutex> queue(graphics_queue_mutex());
+        g.stereoOn = stereoNow;
+        g.stereoSwap = stereo::frame.swap;
+        if (!stereoNow) g.panel[kRightEye].hasPicture = false;  // stereo off: the TV is the mono quad again
         for (int i = 0; i < kPanels; ++i) {
             if (!source[i]) continue;
             Panel& p = g.panel[i];
             if (p.swapchain && (extent[i].width != p.pictureWidth || extent[i].height != p.pictureHeight))
                 destroy_swapchain(p);  // the picture changed size (resolution setting): a new swapchain
-            bool good = make_swapchain(i, source[i]->fmt.pixel, screen[i]->scanSrgb, extent[i]);
+            // stereoRight.srgb is never set by the game (only the TV's and GamePad's are), so its scanSrgb stays false;
+            // the right eye shows the same kind of picture as the TV: use the TV's value
+            const bool linearValues = i == kRightEye ? R.tv.scanSrgb : screen[i]->scanSrgb;
+            bool good = make_swapchain(i, source[i]->fmt.pixel, linearValues, extent[i]);
             if (good) {
                 XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
                 good = ok(xrAcquireSwapchainImage(p.swapchain, &ai, &p.index), "xrAcquireSwapchainImage");
@@ -1266,11 +1662,12 @@ void sfg_xr_record() {
             }
         }
     }
+    if (!source[0] && !source[1] && !source[kRightEye]) return;
     VkCommandBuffer cmd = command_buffer();
     Snapshot view;  // the controllers' beam spots
     {
         std::lock_guard<std::mutex> lock(g_snap_mu);
-        for (int i = 0; i < kPanels; ++i)
+        for (int i = 0; i < 2; ++i)
             for (int h = 0; h < 2; ++h) view.dot[i][h] = g_snap.dot[i][h];
     }
     for (int i = 0; i < kPanels; ++i) {
@@ -1297,7 +1694,7 @@ void sfg_xr_record() {
         blit.dstOffsets[1] = {int32_t(p.width), int32_t(p.height), 1};
         record::vkCmdBlitImage(cmd, source[i]->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-        for (int h = 0; h < 2; ++h) draw_dot(cmd, b.image, int(p.width), int(p.height), view.dot[i][h], h);
+        for (int h = 0; h < 2; ++h) draw_dot(cmd, b.image, int(p.width), int(p.height), view.dot[i == kRightEye ? 0 : i][h], h);  // the right-eye copy gets the TV's dots
         b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;  // as the runtime takes it back
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1309,7 +1706,7 @@ void sfg_xr_record() {
 
 // backend.cpp present(), TV screen, after its commands were submitted: hand the panel images back.
 void sfg_xr_submitted() {
-    if (!g.panel[0].acquired && !g.panel[1].acquired) return;
+    if (!g.panel[0].acquired && !g.panel[1].acquired && !g.panel[kRightEye].acquired) return;
     std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
     for (int i = 0; i < kPanels; ++i) {
         Panel& p = g.panel[i];
